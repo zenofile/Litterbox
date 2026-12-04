@@ -1,6 +1,7 @@
 use anyhow::Result;
 use clap::ValueEnum;
 use shared::env::get_env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub use shared::env::xdg_runtime_dir;
@@ -89,6 +90,33 @@ pub fn home_dir() -> Result<PathBuf> {
     get_env("HOME").map(PathBuf::from)
 }
 
+fn resolve_xdg_dir(
+    xdg_value: Option<OsString>,
+    home_dir: impl FnOnce() -> Result<PathBuf>,
+    default_suffix: &str,
+) -> Result<PathBuf> {
+    if let Some(value) = xdg_value {
+        let path = PathBuf::from(value);
+        if path.is_absolute() {
+            return Ok(path);
+        }
+    }
+
+    Ok(home_dir()?.join(default_suffix))
+}
+
+pub fn xdg_config_home() -> Result<PathBuf> {
+    resolve_xdg_dir(std::env::var_os("XDG_CONFIG_HOME"), home_dir, ".config")
+}
+
+pub fn xdg_data_home() -> Result<PathBuf> {
+    resolve_xdg_dir(std::env::var_os("XDG_DATA_HOME"), home_dir, ".local/share")
+}
+
+pub fn xdg_state_home() -> Result<PathBuf> {
+    resolve_xdg_dir(std::env::var_os("XDG_STATE_HOME"), home_dir, ".local/state")
+}
+
 pub fn wayland_display() -> Result<String> {
     get_env("WAYLAND_DISPLAY")
 }
@@ -174,5 +202,56 @@ mod tests {
             let vars = EnvPreset::Time.resolve_env_vars();
             assert_eq!(vars, vec![format!("TZ={expected_tz}")]);
         }
+    }
+
+    #[test]
+    fn test_resolve_xdg_dir_uses_absolute_value() {
+        let result = resolve_xdg_dir(
+            Some(OsString::from("/custom/config")),
+            || anyhow::bail!("HOME should not be queried"),
+            ".config",
+        )
+        .unwrap();
+
+        assert_eq!(result, PathBuf::from("/custom/config"));
+    }
+
+    #[test]
+    fn test_resolve_xdg_dir_falls_back_when_unset() {
+        let result =
+            resolve_xdg_dir(None, || Ok(PathBuf::from("/home/alice")), ".local/share").unwrap();
+
+        assert_eq!(result, PathBuf::from("/home/alice/.local/share"));
+    }
+
+    #[test]
+    fn test_resolve_xdg_dir_ignores_empty_or_relative_value() {
+        let empty = resolve_xdg_dir(
+            Some(OsString::from("")),
+            || Ok(PathBuf::from("/home/alice")),
+            ".config",
+        )
+        .unwrap();
+        assert_eq!(empty, PathBuf::from("/home/alice/.config"));
+
+        let relative = resolve_xdg_dir(
+            Some(OsString::from("relative/state")),
+            || Ok(PathBuf::from("/home/alice")),
+            ".local/state",
+        )
+        .unwrap();
+        assert_eq!(relative, PathBuf::from("/home/alice/.local/state"));
+    }
+
+    #[test]
+    fn test_resolve_xdg_dir_errors_when_fallback_home_missing() {
+        let err = resolve_xdg_dir(
+            None,
+            || anyhow::bail!("Environment variable HOME is not defined"),
+            ".config",
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("HOME"));
     }
 }

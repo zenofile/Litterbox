@@ -26,7 +26,8 @@ pub async fn run(lbx_name: &str, password: &str) -> Result<()> {
     }
 
     let my_pid = std::process::id();
-    std::fs::write(&daemon_lock, my_pid.to_string()).context("Failed to write daemon lock file")?;
+    files::write_file(&daemon_lock, &my_pid.to_string())
+        .context("Failed to write daemon lock file")?;
 
     let keys = Keys::load()?;
     keys.start_ssh_server(lbx_name, password).await?;

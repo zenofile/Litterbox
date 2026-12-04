@@ -80,13 +80,13 @@ cargo build --release
 
 ### 1. Define
 
-First you will need to define your Litterbox by running `litterbox define LBX_NAME`. This will prompt you to pick a template and will place a Dockerfile in your `~/Litterbox/definitions` directory. The templates are a bit opinionated about what gets installed by default, so feel free to modify them! Please take note that (as described in the Dockerfile templates), anything you do inside the container's home directory during the image build phase will "disappear" when the container runs. This is because a different directory on your host (in `~/Litterbox/homes`) gets mounted over it at runtime. Thus, the Dockerfiles instead provide a script which gets run the first time that the container starts in order to set up the home directory.
+First you will need to define your Litterbox by running `litterbox define LBX_NAME`. This will prompt you to pick a template and will place a Dockerfile in your `$XDG_CONFIG_HOME/litterbox/definitions` directory (defaulting to `~/.config/litterbox/definitions`). The templates are a bit opinionated about what gets installed by default, so feel free to modify them! Please take note that (as described in the Dockerfile templates), anything you do inside the container's home directory during the image build phase will "disappear" when the container runs. This is because a different directory on your host (in `$XDG_DATA_HOME/litterbox/homes`, defaulting to `~/.local/share/litterbox/homes`) gets mounted over it at runtime. Thus, the Dockerfiles instead provide a script which gets run the first time that the container starts in order to set up the home directory.
 
 ### 2. Build
 
 Then you will need to build your Litterbox by running `litterbox build LBX_NAME`. If you ever want to delete it again, simply run `litterbox delete LBX_NAME`. If you try to build a Litterbox that already exists, you will be offered the option to rebuild it or to do nothing.
 
-During the build process, you will be asked various questions related to how you want to configure this Litterbox. These primarily concern which non-default access you want to give this Litterbox (such as wether it should have access to PipeWire). These settings are stored at `~/Litterbox/definitions/LBX_NAME.ron` and can be changed either by editing the file directly or by rebuilding the Litterbox and opting to change the settings. The settings file is reloaded every time you enter the Litterbox: if the container is not running, it is recreated with the new settings (after committing its filesystem, so changes made inside the container outside your home directory are preserved). If the container is running, the new settings are applied the next time it is recreated. Changes to the Dockerfile still require rebuilding the image.
+During the build process, you will be asked various questions related to how you want to configure this Litterbox. These primarily concern which non-default access you want to give this Litterbox (such as wether it should have access to PipeWire). These settings are stored at `$XDG_CONFIG_HOME/litterbox/definitions/LBX_NAME.ron` (defaulting to `~/.config/litterbox/definitions/LBX_NAME.ron`) and can be changed either by editing the file directly or by rebuilding the Litterbox and opting to change the settings. The settings file is reloaded every time you enter the Litterbox: if the container is not running, it is recreated with the new settings (after committing its filesystem, so changes made inside the container outside your home directory are preserved). If the container is running, the new settings are applied the next time it is recreated. Changes to the Dockerfile still require rebuilding the image.
 
 ### 3. Enter
 
@@ -94,7 +94,7 @@ Finally you can then enter your Litterbox by running `litterbox enter LBX_NAME`.
 
 ### 4. Keys
 
-If you want SSH keys to be available inside a Litterbox, simply run `litterbox keys generate KEY_NAME` to genererate a random key. You can then attach it to a Litterbox by running `litterbox keys attach KEY_NAME LBX_NAME` and detach it again using `litterbox keys attach KEY_NAME`. You can also view the public key by running `litterbox keys print KEY_NAME`. When a key is attached to a Litterbox, it is available through an SSH agent socket and each attempted interaction with the agent prompts a confirmation window to pop up. Also note that the keys are stored in `~/Litterbox/keys.ron` and encrypted with a password that you chose.
+If you want SSH keys to be available inside a Litterbox, simply run `litterbox keys generate KEY_NAME` to genererate a random key. You can then attach it to a Litterbox by running `litterbox keys attach KEY_NAME LBX_NAME` and detach it again using `litterbox keys attach KEY_NAME`. You can also view the public key by running `litterbox keys print KEY_NAME`. When a key is attached to a Litterbox, it is available through an SSH agent socket and each attempted interaction with the agent prompts a confirmation window to pop up. Also note that the keys are stored in `$XDG_DATA_HOME/litterbox/keys.ron` (defaulting to `~/.local/share/litterbox/keys.ron`) and encrypted with a password that you chose.
 
 ### 5. Devices
 
@@ -102,7 +102,7 @@ If you ever need to make a device (such as a virtual serial port) available insi
 
 ### 6. Mounting host projects
 
-You do not have to move your projects into `~/Litterbox/homes` in order to work on them. From inside a project directory, run:
+You do not have to move your projects into `$XDG_DATA_HOME/litterbox/homes` in order to work on them. From inside a project directory, run:
 
 ```bash
 cd /path/to/project
