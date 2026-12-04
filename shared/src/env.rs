@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 
 pub fn get_env(var: &'static str) -> Result<String> {
@@ -6,7 +6,12 @@ pub fn get_env(var: &'static str) -> Result<String> {
 }
 
 pub fn xdg_runtime_dir() -> Result<PathBuf> {
-    get_env("XDG_RUNTIME_DIR").map(PathBuf::from)
+    let dir = PathBuf::from(get_env("XDG_RUNTIME_DIR")?);
+    ensure!(
+        dir.is_absolute(),
+        "Environment variable XDG_RUNTIME_DIR must be an absolute path, got {dir:?}"
+    );
+    Ok(dir)
 }
 
 pub fn shell() -> Result<String> {
