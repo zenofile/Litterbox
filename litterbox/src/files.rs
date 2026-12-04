@@ -5,32 +5,48 @@ use std::path::{Path, PathBuf};
 
 use crate::env;
 
-fn path_relative_to_lbx_root(relative_path: &str) -> Result<PathBuf> {
-    let home_dir = env::home_dir()?;
-    let home_path = Path::new(&home_dir);
-    let full_path = home_path.join("Litterbox").join(relative_path);
+const APP_DIR_NAME: &str = "litterbox";
 
-    Ok(full_path)
+fn config_path(relative_path: &str) -> Result<PathBuf> {
+    Ok(env::xdg_config_home()?
+        .join(APP_DIR_NAME)
+        .join(relative_path))
+}
+
+fn data_path(relative_path: &str) -> Result<PathBuf> {
+    Ok(env::xdg_data_home()?.join(APP_DIR_NAME).join(relative_path))
+}
+
+fn state_path(relative_path: &str) -> Result<PathBuf> {
+    Ok(env::xdg_state_home()?
+        .join(APP_DIR_NAME)
+        .join(relative_path))
+}
+
+fn runtime_path(relative_path: &str) -> Result<PathBuf> {
+    Ok(env::xdg_runtime_dir()?
+        .join(APP_DIR_NAME)
+        .join(relative_path))
 }
 
 pub fn dockerfile_path(lbx_name: &str) -> Result<PathBuf> {
-    path_relative_to_lbx_root(&format!("definitions/{lbx_name}.Dockerfile"))
+    config_path(&format!("definitions/{lbx_name}.Dockerfile"))
 }
 
 pub fn keyfile_path() -> Result<PathBuf> {
-    path_relative_to_lbx_root("keys.ron")
+    data_path("keys.ron")
 }
 
 pub fn lbx_home_path(lbx_name: &str) -> Result<PathBuf> {
-    path_relative_to_lbx_root(&format!("homes/{lbx_name}"))
+    data_path(&format!("homes/{lbx_name}"))
 }
 
 pub fn settings_path(lbx_name: &str) -> Result<PathBuf> {
-    path_relative_to_lbx_root(&format!("definitions/{lbx_name}.ron"))
+    config_path(&format!("definitions/{lbx_name}.ron"))
 }
 
 pub fn ssh_sock_path(lbx_name: &str) -> Result<PathBuf> {
-    path_relative_to_lbx_root(&format!(".ssh/{lbx_name}.sock"))
+    runtime_path(&format!("ssh/{lbx_name}.sock"))
 }
 
 /// Creates an empty file at `path` if it does not exist yet.
@@ -54,28 +70,32 @@ pub fn ensure_session_lock_file(lbx_name: &str) -> Result<()> {
     ensure_file_exists(&session_lock_path(lbx_name)?)
 }
 pub fn daemon_lock_path(lbx_name: &str) -> Result<PathBuf> {
-    path_relative_to_lbx_root(&format!(".daemon-{lbx_name}.lock"))
+    runtime_path(&format!("daemon-{lbx_name}.lock"))
 }
 
 pub fn session_lock_path(lbx_name: &str) -> Result<PathBuf> {
-    path_relative_to_lbx_root(&format!(".session-{lbx_name}.lock"))
+    runtime_path(&format!("session-{lbx_name}.lock"))
 }
 
 /// Host directory that holds the dynamically mounted project directories for
 /// a Litterbox. It is bind-mounted into the container at
 /// [`crate::mounts::CONTAINER_SHARED_DIR`].
 pub fn mounts_dir_path(lbx_name: &str) -> Result<PathBuf> {
-    path_relative_to_lbx_root(&format!("mounts/{lbx_name}"))
+    runtime_path(&format!("mounts/{lbx_name}"))
 }
 
 /// Serialises mount changes for a Litterbox across concurrent `enter`
 /// invocations.
 pub fn mount_lock_path(lbx_name: &str) -> Result<PathBuf> {
-    path_relative_to_lbx_root(&format!(".mounts-{lbx_name}.lock"))
+    runtime_path(&format!("mounts-{lbx_name}.lock"))
+}
+
+pub fn daemon_log_path(lbx_name: &str) -> Result<PathBuf> {
+    state_path(&format!("logs/daemon-{lbx_name}.log"))
 }
 
 pub fn daemon_log_file(lbx_name: &str) -> Result<File> {
-    let path = path_relative_to_lbx_root(&format!("logs/daemon-{lbx_name}.log"))?;
+    let path = daemon_log_path(lbx_name)?;
     let output_dir = path.parent().expect("Path should have parent.");
 
     fs::create_dir_all(output_dir)?;
@@ -212,5 +232,169 @@ impl Drop for SshSockFile {
         } else {
             log::error!("No SSH socket file to clean up: {:#?}", self.path());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(key, value) in vars {
+                saved.push((key, std::env::var_os(key)));
+                // SAFETY: Protected by ENV_LOCK across all tests touching these variables.
+                unsafe {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                // SAFETY: Protected by ENV_LOCK across all tests touching these variables.
+                unsafe {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn paths_respect_explicit_xdg_env_vars() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some("/tmp/fake-home")),
+            ("XDG_CONFIG_HOME", Some("/tmp/xdg-config")),
+            ("XDG_DATA_HOME", Some("/tmp/xdg-data")),
+            ("XDG_STATE_HOME", Some("/tmp/xdg-state")),
+            ("XDG_RUNTIME_DIR", Some("/tmp/xdg-runtime")),
+        ]);
+
+        assert_eq!(
+            dockerfile_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-config/litterbox/definitions/dev.Dockerfile")
+        );
+        assert_eq!(
+            settings_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-config/litterbox/definitions/dev.ron")
+        );
+        assert_eq!(
+            lbx_home_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-data/litterbox/homes/dev")
+        );
+        assert_eq!(
+            keyfile_path().unwrap(),
+            PathBuf::from("/tmp/xdg-data/litterbox/keys.ron")
+        );
+        assert_eq!(
+            daemon_log_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-state/litterbox/logs/daemon-dev.log")
+        );
+        assert_eq!(
+            ssh_sock_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-runtime/litterbox/ssh/dev.sock")
+        );
+        assert_eq!(
+            daemon_lock_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-runtime/litterbox/daemon-dev.lock")
+        );
+        assert_eq!(
+            session_lock_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-runtime/litterbox/session-dev.lock")
+        );
+        assert_eq!(
+            mount_lock_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-runtime/litterbox/mounts-dev.lock")
+        );
+        assert_eq!(
+            mounts_dir_path("dev").unwrap(),
+            PathBuf::from("/tmp/xdg-runtime/litterbox/mounts/dev")
+        );
+    }
+
+    #[test]
+    fn paths_fall_back_to_xdg_defaults_when_unset() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some("/tmp/fake-home")),
+            ("XDG_CONFIG_HOME", None),
+            ("XDG_DATA_HOME", None),
+            ("XDG_STATE_HOME", None),
+            ("XDG_RUNTIME_DIR", Some("/tmp/xdg-runtime")),
+        ]);
+
+        assert_eq!(
+            dockerfile_path("dev").unwrap(),
+            PathBuf::from("/tmp/fake-home/.config/litterbox/definitions/dev.Dockerfile")
+        );
+        assert_eq!(
+            settings_path("dev").unwrap(),
+            PathBuf::from("/tmp/fake-home/.config/litterbox/definitions/dev.ron")
+        );
+        assert_eq!(
+            lbx_home_path("dev").unwrap(),
+            PathBuf::from("/tmp/fake-home/.local/share/litterbox/homes/dev")
+        );
+        assert_eq!(
+            keyfile_path().unwrap(),
+            PathBuf::from("/tmp/fake-home/.local/share/litterbox/keys.ron")
+        );
+        assert_eq!(
+            daemon_log_path("dev").unwrap(),
+            PathBuf::from("/tmp/fake-home/.local/state/litterbox/logs/daemon-dev.log")
+        );
+    }
+
+    #[test]
+    fn paths_ignore_empty_or_relative_xdg_env_vars() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::set(&[
+            ("HOME", Some("/tmp/fake-home")),
+            ("XDG_CONFIG_HOME", Some("")),
+            ("XDG_DATA_HOME", Some("relative/data")),
+            ("XDG_STATE_HOME", Some("relative/state")),
+            ("XDG_RUNTIME_DIR", Some("/tmp/xdg-runtime")),
+        ]);
+
+        assert_eq!(
+            dockerfile_path("dev").unwrap(),
+            PathBuf::from("/tmp/fake-home/.config/litterbox/definitions/dev.Dockerfile")
+        );
+        assert_eq!(
+            lbx_home_path("dev").unwrap(),
+            PathBuf::from("/tmp/fake-home/.local/share/litterbox/homes/dev")
+        );
+        assert_eq!(
+            daemon_log_path("dev").unwrap(),
+            PathBuf::from("/tmp/fake-home/.local/state/litterbox/logs/daemon-dev.log")
+        );
+    }
+
+    #[test]
+    fn runtime_paths_reject_empty_or_relative_xdg_runtime_dir() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = EnvGuard::set(&[("XDG_RUNTIME_DIR", Some("relative/runtime"))]);
+
+        let err = ssh_sock_path("dev").unwrap_err();
+        assert!(err.to_string().contains("XDG_RUNTIME_DIR"));
     }
 }

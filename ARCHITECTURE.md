@@ -26,10 +26,10 @@ A long-running daemon process manages each Litterbox. It is started automaticall
 - Monitors active sessions via lockfiles
 - Automatically stops the container when all sessions close
 
-**Lockfiles** in `~/Litterbox/`:
+**Lockfiles** in `$XDG_RUNTIME_DIR/litterbox/`:
 
-- `.daemon-{LBX_NAME}.lock` - Contains the daemon's PID. Prevents multiple daemons from running simultaneously.
-- `.session-{LBX_NAME}.lock` - Contains PIDs of all active terminal sessions. The daemon periodically cleans stale PIDs and stops the container when this file becomes empty.
+- `daemon-{LBX_NAME}.lock` - Contains the daemon's PID. Prevents multiple daemons from running simultaneously.
+- `session-{LBX_NAME}.lock` - Contains PIDs of all active terminal sessions. The daemon periodically cleans stale PIDs and stops the container when this file becomes empty.
 
 ### SSH Key Architecture
 
@@ -37,7 +37,7 @@ Litterbox implements a custom SSH agent to control key access.
 
 **Components:**
 
-1. **Key Storage** - Keys are stored in `~/Litterbox/keys.ron`, encrypted with a user-provided password.
+1. **Key Storage** - Keys are stored in `$XDG_DATA_HOME/litterbox/keys.ron`, encrypted with a user-provided password.
 
 2. **SSH Agent Server** - A custom agent implementation built on russh that:
    - Runs inside the daemon as an async task
@@ -76,8 +76,8 @@ The isolation model restricts what the container can access:
 
 **Mounted Paths:**
 
-- `~/Litterbox/homes/{name}` → `/home/user` (user's home inside container)
-- `~/Litterbox/mounts/{name}` → `/home/user/shared` (read-only, `rslave`; see below)
+- `$XDG_DATA_HOME/litterbox/homes/{name}` → `/home/user` (user's home inside container)
+- `$XDG_RUNTIME_DIR/litterbox/mounts/{name}` → `/home/user/shared` (read-only, `rslave`; see below)
 - Dynamically mounted projects → `/home/user/shared/{project}` (read-write)
 - `/lbx-init` (binary, read-only) → Container entrypoint
 - `/session.lock` (host's session lock, read-only) → Used for waiting
@@ -94,13 +94,13 @@ The isolation model restricts what the container can access:
 ### Dynamic Project Mounts
 
 `litterbox enter NAME --mount [PATH]` makes a project directory available
-without moving it into `~/Litterbox/homes`:
+without moving it into `$XDG_DATA_HOME/litterbox/homes`:
 
 1. Each Litterbox has a dedicated host directory,
-   `~/Litterbox/mounts/{name}`. It is bind-mounted into the container at
+   `$XDG_RUNTIME_DIR/litterbox/mounts/{name}`. It is bind-mounted into the container at
    `/home/user/shared` with `rslave` propagation and mounted read-only.
 2. `litterbox` bind-mounts each requested project into that directory on the
-   host (`~/Litterbox/mounts/{name}/{project}`). Because the container's mount
+   host (`$XDG_RUNTIME_DIR/litterbox/mounts/{name}/{project}`). Because the container's mount
    is a slave of the host mount, the new mount appears in the running
    container's mount namespace.
 3. The entrypoint receives an `--allow` argument for every visible mount. This
@@ -145,7 +145,7 @@ When a user runs `litterbox enter NAME`:
 
 1. **Container Check** - Verify the container exists; if a previous re-creation removed it, recreate it from the existing image and saved settings.
 2. **Mount Support Preparation** - When `--mount` is used, resolve the sources and verify that the host shared directory has shared propagation. If necessary, make it a shared mount with `sudo` and recreate a stopped container so that it can be created with `rslave`.
-3. **Settings Reload** - Re-read `~/Litterbox/definitions/NAME.ron`. If it differs from the `work.litterbox.settings` fingerprint label recorded on the container and the container is stopped, commit the container's filesystem to its image and recreate the container with the new settings. Running containers are left untouched; their settings are applied on the next re-creation.
+3. **Settings Reload** - Re-read `$XDG_CONFIG_HOME/litterbox/definitions/NAME.ron`. If it differs from the `work.litterbox.settings` fingerprint label recorded on the container and the container is stopped, commit the container's filesystem to its image and recreate the container with the new settings. Running containers are left untouched; their settings are applied on the next re-creation.
 4. **Mount Lock and Session Registration** - Take a per-Litterbox mount lock, clean dead PIDs from the session lockfile, remove stale project mounts if the container is stopped, and add the terminal's PID to the session lockfile.
 5. **Container and Daemon Start** - Start the daemon if necessary (it binds the SSH agent socket) and start the container if it is not running.
 6. **Project Mounts** - Bind-mount the requested projects into the host shared directory. The container's slave mount receives them immediately.
