@@ -46,7 +46,7 @@ Litterbox implements a custom SSH agent to control key access.
 
 3. **Confirmation System** - Before any key operation (sign, list, add, remove), the agent spawns a GUI confirmation dialog. Keys attached normally are registered with `Constraint::Confirm` so signing is confirmed per key, while keys attached with `--no-confirm` are registered without `Constraint::Confirm` and auto-approved. Users can:
    - Approve the single request
-   - Approve for 10 seconds (for signing requests)
+   - Approve for 10 seconds (for `RequestKeys` or per-key `Sign` requests)
    - Approve for the entire session (subsequent `RequestKeys` or per-key `Sign` requests are auto-approved until the container/daemon stops)
    - Decline the request
 

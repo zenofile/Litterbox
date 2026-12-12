@@ -11,60 +11,95 @@ struct ConfirmationDialog<'a> {
     key_name: Option<&'a str>,
 }
 
+impl ConfirmationDialog<'_> {
+    fn add_response_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        response: UserResponse,
+        min_width: f32,
+    ) {
+        if ui
+            .add(egui::Button::new(label).min_size(egui::vec2(min_width, 0.0)))
+            .clicked()
+        {
+            *self.user_response = response;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+    fn render(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+        egui::CentralPanel::default()
+            .show(ui, |ui| {
+                ui.heading("New SSH Request");
+                ui.horizontal(|ui| {
+                    ui.label("From Litterbox:");
+                    ui.label(egui::RichText::new(self.lbx_name).strong());
+                });
+
+                if let Some(key_name) = self.key_name {
+                    ui.horizontal(|ui| {
+                        ui.label("Key:");
+                        ui.label(egui::RichText::new(key_name).strong());
+                    });
+                }
+
+                ui.add(
+                    egui::Image::new(egui::include_image!("../../assets/cat.svg")).max_width(400.0),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Request:");
+                    ui.label(egui::RichText::new(self.user_request.to_string()).strong());
+                });
+
+                let col_w = ((ui.available_width() - ui.spacing().item_spacing.x) / 2.0).max(0.0);
+                ui.horizontal(|ui| {
+                    self.add_response_button(ui, "Approve", UserResponse::Approved, col_w);
+                    self.add_response_button(ui, "Decline", UserResponse::Declined, col_w);
+                });
+
+                if has_extended_approvals(self.user_request) {
+                    ui.horizontal(|ui| {
+                        self.add_response_button(
+                            ui,
+                            "Approve for 10s",
+                            UserResponse::ApprovedFor10s,
+                            col_w,
+                        );
+                        self.add_response_button(
+                            ui,
+                            "Approve for Session",
+                            UserResponse::ApprovedForSession,
+                            col_w,
+                        );
+                    });
+                }
+
+                ui.min_rect()
+            })
+            .inner
+    }
+}
+
 impl eframe::App for ConfirmationDialog<'_> {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("New SSH Request");
-            ui.horizontal(|ui| {
-                ui.label("From Litterbox:");
-                ui.label(egui::RichText::new(self.lbx_name).strong());
-            });
-
-            if let Some(key_name) = self.key_name {
-                ui.horizontal(|ui| {
-                    ui.label("Key:");
-                    ui.label(egui::RichText::new(key_name).strong());
-                });
-            }
-
-            ui.add(
-                egui::Image::new(egui::include_image!("../../assets/cat.svg"))
-                    .max_width(270.0)
-                    .max_height(240.0),
-            );
-            ui.horizontal(|ui| {
-                ui.label("Request:");
-                ui.label(egui::RichText::new(self.user_request.to_string()).strong());
-            });
-
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Approve").clicked() {
-                    *self.user_response = UserResponse::Approved;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-
-                if ui.button("Decline").clicked() {
-                    *self.user_response = UserResponse::Declined;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-
-                let may_approve_for_10s = *self.user_request == UserRequest::Sign;
-                if may_approve_for_10s && ui.button("Approve for 10s").clicked() {
-                    *self.user_response = UserResponse::ApprovedFor10s;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-
-                let may_approve_for_session = matches!(
-                    *self.user_request,
-                    UserRequest::RequestKeys | UserRequest::Sign
-                );
-                if may_approve_for_session && ui.button("Approve for Session").clicked() {
-                    *self.user_response = UserResponse::ApprovedForSession;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            });
-        });
+        self.render(ui);
     }
+}
+
+fn has_extended_approvals(user_request: &UserRequest) -> bool {
+    matches!(user_request, UserRequest::RequestKeys | UserRequest::Sign)
+}
+
+fn dialog_inner_size(user_request: &UserRequest, has_key_name: bool) -> egui::Vec2 {
+    let width = 296.0;
+    let mut height = 374.0;
+    if has_key_name {
+        height += 21.0;
+    }
+    if has_extended_approvals(user_request) {
+        height += 26.0;
+    }
+    egui::vec2(width, height)
 }
 
 /// Ask the user to confirm a request (for internal use)
@@ -85,13 +120,13 @@ pub struct Command {
 
 impl Command {
     pub fn run(self) -> Result<()> {
-        let mut native_options = eframe::NativeOptions::default();
-        native_options.viewport.inner_size = Some((360.0, 400.0).into());
-
         let user_request = self
             .request
             .parse()
             .expect("User request input should be valid.");
+        let mut native_options = eframe::NativeOptions::default();
+        native_options.viewport.inner_size =
+            Some(dialog_inner_size(&user_request, self.key_name.is_some()));
         let mut user_response = UserResponse::Declined;
 
         let run_result = eframe::run_native(
@@ -117,5 +152,72 @@ impl Command {
         print!("{user_response}");
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measure_layout(
+        user_request: UserRequest,
+        key_name: Option<&str>,
+    ) -> (egui::Vec2, egui::Rect) {
+        let size = dialog_inner_size(&user_request, key_name.is_some());
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+
+        let mut user_response = UserResponse::Declined;
+        let mut min_rect = egui::Rect::NOTHING;
+
+        // Run a few frames so the SVG image loader resolves its intrinsic aspect ratio.
+        for _ in 0..5 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let mut dialog = ConfirmationDialog {
+                    user_response: &mut user_response,
+                    user_request: &user_request,
+                    lbx_name: "agent",
+                    key_name,
+                };
+                min_rect = dialog.render(ui);
+            });
+            out.textures_delta.clear();
+        }
+
+        (size, min_rect)
+    }
+
+    #[test]
+    fn dialog_content_fits_within_inner_size() {
+        for (req, key) in [
+            (UserRequest::RequestKeys, None),
+            (UserRequest::Sign, None),
+            (UserRequest::Sign, Some("my-ssh-key")),
+            (UserRequest::AddKeys, None),
+        ] {
+            let (size, rect) = measure_layout(req, key);
+            assert!(
+                rect.max.x <= size.x - 7.5,
+                "horizontal overflow for {req:?} (key={key:?}): content max_x={} vs width={}",
+                rect.max.x,
+                size.x
+            );
+            assert!(
+                rect.max.y <= size.y - 7.0,
+                "vertical overflow for {req:?} (key={key:?}): content max_y={} vs height={}",
+                rect.max.y,
+                size.y
+            );
+            assert!(
+                size.y - rect.max.y <= 16.0,
+                "excess bottom whitespace for {req:?} (key={key:?}): content max_y={} vs height={}",
+                rect.max.y,
+                size.y
+            );
+        }
     }
 }

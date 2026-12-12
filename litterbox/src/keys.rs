@@ -476,9 +476,7 @@ impl Keys {
         }
 
         if auto_approve_request_keys {
-            agent_state
-                .approved_for_session
-                .store(true, Ordering::SeqCst);
+            agent_state.approve_request_keys_for_session().await;
         }
 
         // Ensure the agent will now start prompting for authorization
