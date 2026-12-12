@@ -58,6 +58,8 @@ struct Key {
     name: String,
     encrypted_key: Vec<u8>,
     attached_litterboxes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    no_confirm_litterboxes: Vec<String>,
 }
 
 impl Key {
@@ -66,7 +68,14 @@ impl Key {
             name: name.to_owned(),
             encrypted_key: Self::encrypt(private_key, password),
             attached_litterboxes: Vec::new(),
+            no_confirm_litterboxes: Vec::new(),
         }
+    }
+
+    fn is_no_confirm(&self, lbx_name: &str) -> bool {
+        self.no_confirm_litterboxes
+            .iter()
+            .any(|name| name == lbx_name)
     }
 
     fn encrypt(private_key: &PrivateKey, password: &str) -> Vec<u8> {
@@ -96,9 +105,26 @@ impl From<&Key> for KeyTableRow {
     fn from(value: &Key) -> Self {
         Self {
             name: value.name.clone(),
-            attached_litterboxes: value.attached_litterboxes.join(","),
+            attached_litterboxes: value
+                .attached_litterboxes
+                .iter()
+                .map(|name| {
+                    if value.is_no_confirm(name) {
+                        format!("{name} (no-confirm)")
+                    } else {
+                        name.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(","),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AttachOutcome {
+    Attached,
+    Updated,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -282,58 +308,113 @@ impl Keys {
         Ok(())
     }
 
-    pub fn attach(&mut self, key_name: &str, litterbox_name: &str) -> Result<()> {
+    fn attach_in_memory(
+        &mut self,
+        key_name: &str,
+        litterbox_name: &str,
+        no_confirm: bool,
+    ) -> Result<AttachOutcome> {
         match self.key_mut(key_name) {
             Some(key) => {
                 if key
                     .attached_litterboxes
                     .iter()
-                    .any(|name| *name == litterbox_name)
+                    .any(|name| name == litterbox_name)
                 {
-                    bail!(
-                        "Key \"{key_name}\" is already attached to litterbox \"{litterbox_name}\""
-                    );
+                    if key.is_no_confirm(litterbox_name) == no_confirm {
+                        bail!(
+                            "Key \"{key_name}\" is already attached to litterbox \"{litterbox_name}\""
+                        );
+                    }
+
+                    if no_confirm {
+                        key.no_confirm_litterboxes.push(litterbox_name.to_owned());
+                    } else {
+                        key.no_confirm_litterboxes
+                            .retain(|name| name != litterbox_name);
+                    }
+
+                    return Ok(AttachOutcome::Updated);
                 }
 
                 key.attached_litterboxes.push(litterbox_name.to_owned());
-                self.save_to_file()?;
+                if no_confirm {
+                    key.no_confirm_litterboxes.push(litterbox_name.to_owned());
+                }
 
-                eprintln!("Attached \"{key_name}\" to litterbox \"{litterbox_name}\"!");
-                Ok(())
+                Ok(AttachOutcome::Attached)
             }
 
             None => bail!("Key \"{key_name}\" does not exist"),
         }
     }
 
-    pub fn detach(&mut self, key_name: &str) -> Result<()> {
+    pub fn attach(&mut self, key_name: &str, litterbox_name: &str, no_confirm: bool) -> Result<()> {
+        let outcome = self.attach_in_memory(key_name, litterbox_name, no_confirm)?;
+        self.save_to_file()?;
+
+        match outcome {
+            AttachOutcome::Attached if no_confirm => {
+                eprintln!(
+                    "Attached \"{key_name}\" to litterbox \"{litterbox_name}\" without confirmation!"
+                );
+            }
+            AttachOutcome::Attached => {
+                eprintln!("Attached \"{key_name}\" to litterbox \"{litterbox_name}\"!");
+            }
+            AttachOutcome::Updated if no_confirm => {
+                eprintln!(
+                    "Updated \"{key_name}\" on litterbox \"{litterbox_name}\" (confirmation disabled)!"
+                );
+            }
+            AttachOutcome::Updated => {
+                eprintln!(
+                    "Updated \"{key_name}\" on litterbox \"{litterbox_name}\" (confirmation enabled)!"
+                );
+            }
+        }
+        eprintln!("N.B. running litterboxes won't be affected until they are restarted!!");
+        Ok(())
+    }
+
+    fn detach_litterboxes(&mut self, key_name: &str, to_remove: &[String]) -> Result<()> {
         match self.key_mut(key_name) {
             Some(key) => {
-                let to_remove = MultiSelect::new(
-                    "Select the litterboxes you want to detach:",
-                    key.attached_litterboxes.clone(),
-                )
-                .prompt()?;
-
                 key.attached_litterboxes
                     .retain(|name| !to_remove.contains(name));
-
-                self.save_to_file()?;
-                eprintln!(
-                    "Detached {len} {lbox_word} from \"{key_name}\"!",
-                    len = to_remove.len(),
-                    lbox_word = if to_remove.len() == 1 {
-                        "litterbox"
-                    } else {
-                        "litterboxes"
-                    }
-                );
-                eprintln!("N.B. running litterboxes won't be affected until they are restarted!!");
+                key.no_confirm_litterboxes
+                    .retain(|name| !to_remove.contains(name));
                 Ok(())
             }
-
             None => bail!("Key \"{key_name}\" does not exist"),
         }
+    }
+
+    pub fn detach(&mut self, key_name: &str) -> Result<()> {
+        let attached_litterboxes = match self.key(key_name) {
+            Some(key) => key.attached_litterboxes.clone(),
+            None => bail!("Key \"{key_name}\" does not exist"),
+        };
+
+        let to_remove = MultiSelect::new(
+            "Select the litterboxes you want to detach:",
+            attached_litterboxes,
+        )
+        .prompt()?;
+
+        self.detach_litterboxes(key_name, &to_remove)?;
+        self.save_to_file()?;
+        eprintln!(
+            "Detached {len} {lbox_word} from \"{key_name}\"!",
+            len = to_remove.len(),
+            lbox_word = if to_remove.len() == 1 {
+                "litterbox"
+            } else {
+                "litterboxes"
+            }
+        );
+        eprintln!("N.B. running litterboxes won't be affected until they are restarted!!");
+        Ok(())
     }
 
     fn attached_keys(&self, lbx_name: &str) -> Vec<&Key> {
@@ -367,14 +448,37 @@ impl Keys {
         let mut client = russh::keys::agent::client::AgentClient::connect(stream);
 
         debug!("Registering keys to SSH agent.");
-        for key in self.attached_keys(lbx_name) {
-            log::info!("Registering key into agent: {}", key.name);
+        let attached = self.attached_keys(lbx_name);
+        let auto_approve_request_keys = attached.iter().any(|key| key.is_no_confirm(lbx_name));
 
+        for key in attached {
             let decrypted = key.decrypt(password);
-            client
-                .add_identity(&decrypted, &[])
-                .await
-                .context("Failed to register SSH key")?;
+            agent_state
+                .register_key_name(&decrypted, key.name.clone())
+                .await;
+
+            if key.is_no_confirm(lbx_name) {
+                log::info!(
+                    "Registering key into agent without confirmation: {}",
+                    key.name
+                );
+                client
+                    .add_identity(&decrypted, &[])
+                    .await
+                    .context("Failed to register SSH key")?;
+            } else {
+                log::info!("Registering key into agent: {}", key.name);
+                client
+                    .add_identity(&decrypted, &[russh::keys::agent::Constraint::Confirm])
+                    .await
+                    .context("Failed to register SSH key")?;
+            }
+        }
+
+        if auto_approve_request_keys {
+            agent_state
+                .approved_for_session
+                .store(true, Ordering::SeqCst);
         }
 
         // Ensure the agent will now start prompting for authorization
@@ -487,6 +591,7 @@ mod tests {
             name: String::new(),
             encrypted_key: Key::encrypt(&original_key, password),
             attached_litterboxes: Vec::new(),
+            no_confirm_litterboxes: Vec::new(),
         };
         let decrypted_key = encrypted_key.decrypt(password);
         assert_eq!(decrypted_key, original_key);
@@ -503,5 +608,70 @@ mod tests {
             key.public_key().to_openssh().unwrap(),
             imported.public_key().to_openssh().unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_v2_ron_deserializes_without_no_confirm_field() {
+        let legacy_ron = r#"(version:2,password_hash:"hash",keys:[(name:"dev",encrypted_key:[1,2,3],attached_litterboxes:["box1"])])"#;
+        let keys: Keys = ron::from_str(legacy_ron).expect("legacy v2 RON should deserialize");
+        let key = keys.key("dev").expect("key should exist");
+
+        assert_eq!(key.attached_litterboxes, vec!["box1"]);
+        assert!(!key.is_no_confirm("box1"));
+    }
+
+    #[test]
+    fn attach_toggle_and_detach_no_confirm() {
+        let mut keys = Keys {
+            version: 2,
+            password_hash: String::new(),
+            keys: vec![Key {
+                name: "dev".to_string(),
+                encrypted_key: Vec::new(),
+                attached_litterboxes: Vec::new(),
+                no_confirm_litterboxes: Vec::new(),
+            }],
+        };
+
+        assert_eq!(
+            keys.attach_in_memory("dev", "box1", false).unwrap(),
+            AttachOutcome::Attached
+        );
+        assert!(!keys.key("dev").unwrap().is_no_confirm("box1"));
+
+        // Re-attaching with the same setting fails
+        assert!(keys.attach_in_memory("dev", "box1", false).is_err());
+
+        // Toggling to --no-confirm succeeds
+        assert_eq!(
+            keys.attach_in_memory("dev", "box1", true).unwrap(),
+            AttachOutcome::Updated
+        );
+        assert!(keys.key("dev").unwrap().is_no_confirm("box1"));
+
+        // Re-attaching with --no-confirm again fails
+        assert!(keys.attach_in_memory("dev", "box1", true).is_err());
+
+        // Toggling back to confirmation enabled succeeds
+        assert_eq!(
+            keys.attach_in_memory("dev", "box1", false).unwrap(),
+            AttachOutcome::Updated
+        );
+        assert!(!keys.key("dev").unwrap().is_no_confirm("box1"));
+
+        // Attach second box with --no-confirm and verify table formatting
+        assert_eq!(
+            keys.attach_in_memory("dev", "box2", true).unwrap(),
+            AttachOutcome::Attached
+        );
+        let row = KeyTableRow::from(keys.key("dev").unwrap());
+        assert_eq!(row.attached_litterboxes, "box1,box2 (no-confirm)");
+
+        // Detach cleans up both lists
+        keys.detach_litterboxes("dev", &["box2".to_string()])
+            .unwrap();
+        let key = keys.key("dev").unwrap();
+        assert_eq!(key.attached_litterboxes, vec!["box1"]);
+        assert!(key.no_confirm_litterboxes.is_empty());
     }
 }

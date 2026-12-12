@@ -8,6 +8,7 @@ struct ConfirmationDialog<'a> {
     user_response: &'a mut UserResponse,
     user_request: &'a UserRequest,
     lbx_name: &'a str,
+    key_name: Option<&'a str>,
 }
 
 impl eframe::App for ConfirmationDialog<'_> {
@@ -18,6 +19,13 @@ impl eframe::App for ConfirmationDialog<'_> {
                 ui.label("From Litterbox:");
                 ui.label(egui::RichText::new(self.lbx_name).strong());
             });
+
+            if let Some(key_name) = self.key_name {
+                ui.horizontal(|ui| {
+                    ui.label("Key:");
+                    ui.label(egui::RichText::new(key_name).strong());
+                });
+            }
 
             ui.add(
                 egui::Image::new(egui::include_image!("../../assets/cat.svg"))
@@ -69,12 +77,16 @@ pub struct Command {
     /// The name of the litterbox sending the request
     #[arg(long)]
     lbx_name: String,
+
+    /// Optional name of the SSH key being used
+    #[arg(long)]
+    key_name: Option<String>,
 }
 
 impl Command {
     pub fn run(self) -> Result<()> {
         let mut native_options = eframe::NativeOptions::default();
-        native_options.viewport.inner_size = Some((360.0, 380.0).into());
+        native_options.viewport.inner_size = Some((360.0, 400.0).into());
 
         let user_request = self
             .request
@@ -92,6 +104,7 @@ impl Command {
                     user_response: &mut user_response,
                     user_request: &user_request,
                     lbx_name: &self.lbx_name,
+                    key_name: self.key_name.as_deref(),
                 }))
             }),
         );
