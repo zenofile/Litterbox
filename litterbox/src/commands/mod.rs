@@ -1,7 +1,7 @@
 use clap::Subcommand;
 
 mod build;
-mod confirm;
+pub(crate) mod confirm;
 mod daemon;
 mod define;
 mod delete;
@@ -52,4 +52,13 @@ impl Command {
             Command::Daemon(command) => command.run(),
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn parse_args_for_test<T: clap::Args>(name: &'static str, args: &[&str]) -> T {
+    let cmd = T::augment_args(clap::Command::new(name));
+    let matches = cmd
+        .try_get_matches_from(args)
+        .expect("arguments should parse");
+    T::from_arg_matches(&matches).expect("arguments should convert")
 }

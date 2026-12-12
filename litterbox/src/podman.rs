@@ -2,7 +2,11 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use log::{debug, info, warn};
 use nix::unistd::{getgid, getuid};
 use serde::{Deserialize, de::DeserializeOwned};
-use shared::entrypoint::CommonEntrypointOptions;
+use shared::entrypoint::{
+    CONTAINER_HOME, CONTAINER_SHARED_DIR, CONTAINER_USER, CommonEntrypointOptions, EntrypointArgs,
+    LBX_INIT_PATH, SESSION_LOCK_PATH,
+};
+use shared::env::UNCONFINE_LANDLOCK_VAR;
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -16,10 +20,15 @@ use crate::{
     utils::{extract_stdout, trace_arguments},
 };
 
-const LBX_USER: &str = "user";
 const LABEL_NAME: &str = "work.litterbox.name";
 const LABEL_SETTINGS: &str = "work.litterbox.settings";
 const LABEL_SHARED: &str = "work.litterbox.shared";
+
+/// Value of `work.litterbox.shared` when the shared mount has slave propagation enabled.
+const SHARED_MOUNT_READY: &str = "ready";
+
+/// Value of `work.litterbox.shared` when the shared mount exists without propagation yet.
+const SHARED_MOUNT_CONFIGURED: &str = "configured";
 
 /// Represents the GPU device configuration for the container
 enum GpuDevice {
@@ -79,7 +88,7 @@ impl ContainerLabels {
     }
 
     pub fn is_shared_ready(&self) -> bool {
-        self.shared.as_deref() == Some(mounts::SHARED_MOUNT_LABEL)
+        self.shared.as_deref() == Some(SHARED_MOUNT_READY)
     }
 
     pub fn is_shared_configured(&self) -> bool {
@@ -130,14 +139,11 @@ impl Container {
     }
 
     pub fn primary_name(&self) -> Result<&str> {
-        if self.names.len() > 1 {
-            warn!("Litterbox container has more than one name. The first one will be used.");
-        }
-
-        self.names
-            .first()
-            .map(String::as_str)
-            .ok_or_else(|| anyhow!("Container for '{}' has no name", self.labels.name))
+        first_name(
+            &self.names,
+            "Litterbox container has more than one name. The first one will be used.",
+            || format!("Container for '{}' has no name", self.labels.name),
+        )
     }
 }
 
@@ -153,14 +159,34 @@ pub struct Image {
 
 impl Image {
     pub fn primary_name(&self) -> Result<&str> {
-        if self.names.len() > 1 {
-            warn!("Image for Litterbox had more than one name. The first one will be used.");
-        }
+        first_name(
+            &self.names,
+            "Image for Litterbox had more than one name. The first one will be used.",
+            || format!("Image '{}' has no name", self.id),
+        )
+    }
+}
 
-        self.names
-            .first()
-            .map(String::as_str)
-            .ok_or_else(|| anyhow!("Image '{}' has no name", self.id))
+fn first_name<'a>(
+    names: &'a [String],
+    multi_warn: &str,
+    missing_err: impl FnOnce() -> String,
+) -> Result<&'a str> {
+    if names.len() > 1 {
+        warn!("{multi_warn}");
+    }
+
+    names
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| anyhow!(missing_err()))
+}
+
+fn take_unique<T>(mut items: Vec<T>, kind: &str, lbx_name: &str) -> Result<Option<T>> {
+    match items.len() {
+        0 => Ok(None),
+        1 => Ok(Some(items.swap_remove(0))),
+        _ => bail!("Multiple {kind} found for \"{lbx_name}\""),
     }
 }
 
@@ -189,6 +215,16 @@ fn run_podman(cmd: &mut Command) -> Result<()> {
     wait_for_podman(child)
 }
 
+fn run_podman_args<I, S>(args: I) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = Command::new("podman");
+    cmd.args(args);
+    run_podman(&mut cmd)
+}
+
 fn list_containers(filter: &str) -> Result<Vec<Container>> {
     podman_json(&["ps", "--all", "--format", "json", "--filter", filter])
 }
@@ -215,19 +251,12 @@ pub fn get_containers() -> Result<Vec<Container>> {
 }
 
 pub fn get_container(lbx_name: &str) -> Result<Option<Container>> {
-    let mut containers = list_containers(&format!("label={LABEL_NAME}={lbx_name}"))?;
-
-    match containers.len() {
-        0 => Ok(None),
-        1 => Ok(Some(containers.swap_remove(0))),
-        _ => bail!("Multiple containers found for \"{lbx_name}\""),
-    }
+    let containers = list_containers(&format!("label={LABEL_NAME}={lbx_name}"))?;
+    take_unique(containers, "containers", lbx_name)
 }
 
 pub fn is_container_running(lbx_name: &str) -> Result<bool> {
-    let containers = list_containers(&format!("label={LABEL_NAME}={lbx_name}"))?;
-
-    Ok(containers.first().is_some_and(Container::is_running))
+    Ok(get_container(lbx_name)?.is_some_and(|container| container.is_running()))
 }
 
 pub fn get_image(lbx_name: &str) -> Result<Option<Image>> {
@@ -251,11 +280,7 @@ pub fn get_image(lbx_name: &str) -> Result<Option<Image>> {
     // but must not be mistaken for the image that belongs to this Litterbox.
     images.retain(|image| !image.names.is_empty());
 
-    match images.len() {
-        0 => Ok(None),
-        1 => Ok(Some(images.swap_remove(0))),
-        _ => bail!("Multiple images found for \"{lbx_name}\""),
-    }
+    take_unique(images, "images", lbx_name)
 }
 
 /// Ensure the host-side prerequisites for creating a container exist.
@@ -278,7 +303,7 @@ pub fn build_image(lbx_name: &str, image_name: &str, dockerfile_path: &Path) -> 
     cmd.args([
         "build",
         "--build-arg",
-        &format!("USER={LBX_USER}"),
+        &format!("USER={CONTAINER_USER}"),
         "--build-arg",
         &format!("UID={}", getuid().as_raw()),
         "--build-arg",
@@ -299,9 +324,7 @@ pub fn build_image(lbx_name: &str, image_name: &str, dockerfile_path: &Path) -> 
 /// Commit the container's filesystem to `image_name` so that changes made
 /// inside the container survive the re-creation needed to apply new settings.
 pub fn commit_container(container_id: &str, image_name: &str) -> Result<()> {
-    let mut cmd = Command::new("podman");
-    cmd.args(["commit", container_id, image_name]);
-    run_podman(&mut cmd)?;
+    run_podman_args(["commit", container_id, image_name])?;
 
     info!("Committed container state to '{image_name}'.");
     Ok(())
@@ -345,13 +368,17 @@ pub fn create_container(
 
     let ssh_sock_path = files::ssh_sock_path(lbx_name)?;
     let session_lock_file_path = files::session_lock_path(lbx_name)?;
+    let pipewire_socket = settings
+        .expose_pipewire
+        .then(files::pipewire_socket_path)
+        .transpose()?;
 
     let mut cmd = Command::new("podman");
     cmd.arg("create");
 
     cmd.arg("--replace");
-    cmd.args(["--entrypoint", "[\"/lbx-init\", \"wait\"]"]);
-    cmd.args(["--env", &format!("HOME=/home/{LBX_USER}")]);
+    cmd.args(["--entrypoint", &format!("[\"{LBX_INIT_PATH}\", \"wait\"]")]);
+    cmd.args(["--env", &format!("HOME={CONTAINER_HOME}")]);
     // Allow user to specify RUST_LOG to litterbox internal commands. Useful for
     // development and for debugging.
     cmd.args(["--env", "RUST_LOG"]);
@@ -376,9 +403,9 @@ pub fn create_container(
         &format!(
             "{LABEL_SHARED}={}",
             if shared_propagation_ready {
-                mounts::SHARED_MOUNT_LABEL
+                SHARED_MOUNT_READY
             } else {
-                mounts::SHARED_MOUNT_CONFIGURED
+                SHARED_MOUNT_CONFIGURED
             }
         ),
     ]);
@@ -391,13 +418,13 @@ pub fn create_container(
     push_volume(
         &mut cmd,
         &session_lock_file_path,
-        "/session.lock",
+        SESSION_LOCK_PATH,
         Some("ro"),
     );
     push_volume(
         &mut cmd,
         env::lbx_init_binary_path(),
-        "/lbx-init",
+        LBX_INIT_PATH,
         Some("ro"),
     );
     push_volume(
@@ -412,14 +439,14 @@ pub fn create_container(
         rt_dir.join(&wayland_display),
         None,
     );
-    push_volume(&mut cmd, &lbx_home_path, format!("/home/{LBX_USER}"), None);
+    push_volume(&mut cmd, &lbx_home_path, CONTAINER_HOME, None);
 
     // Project directories are bind mounted below this directory on the host
     // and propagate into the container.
     push_volume(
         &mut cmd,
         &lbx_shared_host_path,
-        mounts::CONTAINER_SHARED_DIR,
+        CONTAINER_SHARED_DIR,
         Some(if shared_propagation_ready {
             "ro,rslave"
         } else {
@@ -439,14 +466,26 @@ pub fn create_container(
         }
     }
 
-    if settings.expose_pipewire {
+    append_settings_args(&mut cmd, settings, &rt_dir, pipewire_socket.as_deref());
+
+    // It's best to have the image as the final argument
+    cmd.arg(image);
+
+    run_podman(&mut cmd)?;
+
+    info!("Created container '{container_name}'.");
+    Ok(())
+}
+
+fn append_settings_args(
+    cmd: &mut Command,
+    settings: &LitterboxSettings,
+    rt_dir: &Path,
+    pipewire_socket: Option<&Path>,
+) {
+    if let Some(socket) = pipewire_socket {
         debug!("Appending PipeWire socket args");
-        push_volume(
-            &mut cmd,
-            files::pipewire_socket_path()?,
-            rt_dir.join("pipewire-0"),
-            None,
-        );
+        push_volume(cmd, socket, rt_dir.join("pipewire-0"), None);
     }
 
     if settings.support_tuntap {
@@ -477,7 +516,7 @@ pub fn create_container(
     }
 
     if settings.unconfine_landlock {
-        cmd.args(["--env", "LBX_UNCONFINE_LANDLOCK=1"]);
+        cmd.args(["--env", &format!("{UNCONFINE_LANDLOCK_VAR}=1")]);
     }
 
     if settings.enable_kvm {
@@ -501,14 +540,6 @@ pub fn create_container(
             cmd.arg(arg);
         }
     }
-
-    // It's best to have the image as the final argument
-    cmd.arg(image);
-
-    run_podman(&mut cmd)?;
-
-    info!("Created container '{container_name}'.");
-    Ok(())
 }
 
 /// Commit a stopped container's filesystem back to its image and recreate the
@@ -543,87 +574,80 @@ pub fn start_container(container_id: &str) -> Result<()> {
 }
 
 pub fn remove_container(container_id: &str) -> Result<()> {
-    let mut cmd = Command::new("podman");
-    cmd.args(["rm", container_id]);
-    run_podman(&mut cmd)?;
+    run_podman_args(["rm", container_id])?;
 
     info!("Container for Litterbox deleted!");
     Ok(())
 }
 
 pub fn remove_image(image_id: &str) -> Result<()> {
-    let mut cmd = Command::new("podman");
-    cmd.args(["image", "rm", image_id]);
-    run_podman(&mut cmd)?;
+    run_podman_args(["image", "rm", image_id])?;
 
     info!("Image for Litterbox deleted!");
     Ok(())
+}
+
+fn build_exec_args(container_id: &str, options: ExecOptions, uid: u32, gid: u32) -> Vec<OsString> {
+    let mut args = vec![OsString::from("exec")];
+
+    // Assume -t if we are launching the login shell
+    if options.tty || options.opts.command.is_none() {
+        args.push(OsString::from("--tty"));
+    }
+
+    // Assume -i if we are launching the login shell
+    if options.interactive || options.opts.command.is_none() {
+        args.push(OsString::from("--interactive"));
+    }
+
+    if let Some(workdir) = options.workdir {
+        args.push(OsString::from("--workdir"));
+        args.push(workdir.into_os_string());
+    }
+
+    // We always start as root but drop permissions later if needed
+    args.push(OsString::from("--user"));
+    args.push(OsString::from("root"));
+
+    for env_var in options.env_vars {
+        args.push(OsString::from("--env"));
+        args.push(OsString::from(env_var));
+    }
+
+    for flag in options.additional_flags {
+        args.push(OsString::from(flag));
+    }
+
+    args.push(OsString::from(container_id));
+
+    let entrypoint = EntrypointArgs {
+        uid,
+        gid,
+        allow: options.allow_paths,
+        opts: options.opts,
+    };
+    args.extend(entrypoint.to_exec_args());
+
+    args
 }
 
 pub async fn exec_entrypoint(container_id: &str, options: ExecOptions) -> Result<()> {
     use tokio::process::Command;
 
     let mut exec_cmd = Command::new("podman");
-    exec_cmd.arg("exec");
-
-    // Assume -t if we are launching the login shell
-    if options.tty || options.opts.command.is_none() {
-        exec_cmd.arg("--tty");
-    }
-
-    // Assume -i if we are launching the login shell
-    if options.interactive || options.opts.command.is_none() {
-        exec_cmd.arg("--interactive");
-    }
-
-    if let Some(workdir) = options.workdir {
-        exec_cmd.arg("--workdir").arg(workdir);
-    }
-
-    // We always start as root but drop permissions later if needed
-    exec_cmd.args(["--user", "root"]);
-
-    for env_var in options.env_vars {
-        exec_cmd.args(["--env", &env_var]);
-    }
-
-    for flag in options.additional_flags {
-        exec_cmd.arg(flag);
-    }
-
-    exec_cmd.args([
+    exec_cmd.args(build_exec_args(
         container_id,
-        "/lbx-init",
-        "entrypoint",
-        "--uid",
-        &getuid().to_string(),
-        "--gid",
-        &getgid().to_string(),
-        "--wait",
-        &options.opts.wait.to_string(),
-    ]);
-
-    // Mounted project directories live outside the container's home mount, so
-    // Landlock needs an explicit rule for each one.
-    for path in options.allow_paths {
-        exec_cmd.arg("--allow").arg(path);
-    }
-
-    // The entrypoint is responsible for dropping root if needed
-    if options.opts.root {
-        exec_cmd.arg("--root");
-    }
-
-    if let Some(command) = options.opts.command {
-        exec_cmd.arg("--").arg(command).args(options.opts.args);
-    }
+        options,
+        getuid().as_raw(),
+        getgid().as_raw(),
+    ));
 
     trace_arguments(exec_cmd.as_std());
     let mut exec_child = exec_cmd.spawn().context("Failed to run podman command")?;
     debug!("Entering Litterbox...");
 
     tokio::select! {
-        _ = wait_for_podman_async(&mut exec_child) => {}
+        _ = exec_child.wait() => {}
         _ = tokio::signal::ctrl_c() => {
             let _ = exec_child.kill().await;
         }
@@ -640,15 +664,11 @@ fn wait_for_podman(mut child: Child) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_podman_async(child: &mut tokio::process::Child) -> Result<()> {
-    let res = child.wait().await.context("Failed to run podman command")?;
-    ensure!(res.success(), "Podman command failed");
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::NetworkMode;
+    use shared::entrypoint::WaitBehaviour;
 
     #[test]
     fn push_volume_formats_with_and_without_options() {
@@ -681,7 +701,7 @@ mod tests {
         let configured = ContainerLabels {
             name: "dev".into(),
             settings: None,
-            shared: Some(mounts::SHARED_MOUNT_CONFIGURED.into()),
+            shared: Some(SHARED_MOUNT_CONFIGURED.into()),
         };
         assert!(configured.is_shared_configured());
         assert!(!configured.is_shared_ready());
@@ -689,9 +709,165 @@ mod tests {
         let ready = ContainerLabels {
             name: "dev".into(),
             settings: None,
-            shared: Some(mounts::SHARED_MOUNT_LABEL.into()),
+            shared: Some(SHARED_MOUNT_READY.into()),
         };
         assert!(ready.is_shared_configured());
         assert!(ready.is_shared_ready());
+    }
+
+    #[test]
+    fn append_settings_args_maps_all_enabled_options() {
+        let settings = LitterboxSettings {
+            version: 1,
+            support_ping: true,
+            support_tuntap: true,
+            packet_forwarding: true,
+            expose_pipewire: true,
+            keep_groups: true,
+            enable_kvm: true,
+            expose_kfd: true,
+            unconfine_seccomp: true,
+            unconfine_landlock: true,
+            shm_size_gb: Some(8),
+            network_mode: NetworkMode::Pasta,
+            custom_podman_args: Some("--cpus 4".into()),
+        };
+        let mut cmd = Command::new("podman");
+        append_settings_args(
+            &mut cmd,
+            &settings,
+            Path::new("/run/user/1000"),
+            Some(Path::new("/host/pipewire-0")),
+        );
+
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("--volume"),
+                OsStr::new("/host/pipewire-0:/run/user/1000/pipewire-0"),
+                OsStr::new("--device"),
+                OsStr::new("/dev/net/tun"),
+                OsStr::new("--cap-add"),
+                OsStr::new("NET_ADMIN"),
+                OsStr::new("--cap-add"),
+                OsStr::new("NET_RAW"),
+                OsStr::new("--sysctl"),
+                OsStr::new("net.ipv4.ip_forward=1"),
+                OsStr::new("--sysctl"),
+                OsStr::new("net.ipv6.conf.all.forwarding=1"),
+                OsStr::new("--group-add"),
+                OsStr::new("keep-groups"),
+                OsStr::new("--security-opt"),
+                OsStr::new("seccomp=unconfined"),
+                OsStr::new("--env"),
+                OsStr::new("LBX_UNCONFINE_LANDLOCK=1"),
+                OsStr::new("--device"),
+                OsStr::new("/dev/kvm"),
+                OsStr::new("--device"),
+                OsStr::new("/dev/kfd"),
+                OsStr::new("--shm-size"),
+                OsStr::new("8G"),
+                OsStr::new("--cpus"),
+                OsStr::new("4"),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_exec_args_defaults_tty_and_interactive_only_for_login_shell() {
+        let login_args = build_exec_args(
+            "cid123",
+            ExecOptions {
+                interactive: false,
+                tty: false,
+                workdir: None,
+                allow_paths: vec![PathBuf::from(CONTAINER_SHARED_DIR)],
+                env_vars: vec!["TERM=xterm".into()],
+                additional_flags: vec!["--privileged".into()],
+                opts: CommonEntrypointOptions {
+                    root: false,
+                    wait: WaitBehaviour::Foreground,
+                    command: None,
+                    args: Vec::new(),
+                },
+            },
+            1000,
+            1000,
+        );
+        assert_eq!(
+            login_args,
+            vec![
+                "exec",
+                "--tty",
+                "--interactive",
+                "--user",
+                "root",
+                "--env",
+                "TERM=xterm",
+                "--privileged",
+                "cid123",
+                "/lbx-init",
+                "entrypoint",
+                "--uid",
+                "1000",
+                "--gid",
+                "1000",
+                "--wait",
+                "foreground",
+                "--allow",
+                "/home/user/shared",
+            ]
+        );
+
+        let command_args = build_exec_args(
+            "cid123",
+            ExecOptions {
+                interactive: false,
+                tty: false,
+                workdir: Some(PathBuf::from("/root")),
+                allow_paths: Vec::new(),
+                env_vars: Vec::new(),
+                additional_flags: Vec::new(),
+                opts: CommonEntrypointOptions {
+                    root: true,
+                    wait: WaitBehaviour::Kill,
+                    command: Some(OsString::from("ls")),
+                    args: vec![OsString::from("-la")],
+                },
+            },
+            1000,
+            1000,
+        );
+        assert_eq!(
+            command_args,
+            vec![
+                "exec",
+                "--workdir",
+                "/root",
+                "--user",
+                "root",
+                "cid123",
+                "/lbx-init",
+                "entrypoint",
+                "--uid",
+                "1000",
+                "--gid",
+                "1000",
+                "--wait",
+                "kill",
+                "--root",
+                "--",
+                "ls",
+                "-la",
+            ]
+        );
+    }
+
+    #[test]
+    fn take_unique_handles_zero_one_and_many() {
+        assert_eq!(take_unique::<u32>(vec![], "items", "dev").unwrap(), None);
+        assert_eq!(take_unique(vec![7], "items", "dev").unwrap(), Some(7));
+        assert!(take_unique(vec![1, 2], "items", "dev").is_err());
     }
 }

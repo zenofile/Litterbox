@@ -1,15 +1,14 @@
 use anyhow::{Context, Result};
-use futures::Future;
 use russh::keys::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use strum_macros::{Display, EnumString};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 
+use crate::commands::confirm;
 use crate::files::SshSockFile;
 use crate::{
     env::litterbox_binary_path,
@@ -89,115 +88,91 @@ impl Approval {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalScope<'a> {
+    RequestKeys,
+    Sign(&'a str),
+}
+
 pub fn key_fingerprint(key: &PrivateKey) -> String {
     key.public_key().fingerprint(HashAlg::Sha256).to_string()
 }
 
-struct AgentState {
+#[derive(Default)]
+struct AgentInner {
     /// When the agent is locked, users will need to approve requests
-    locked: AtomicBool,
+    locked: bool,
 
     /// Approval state for listing keys (`RequestKeys`)
-    request_keys_approval: Mutex<Option<Approval>>,
+    request_keys_approval: Option<Approval>,
 
     /// Map from key SHA-256 fingerprint to human-readable key name
-    key_names: Mutex<HashMap<String, String>>,
+    key_names: HashMap<String, String>,
 
     /// Per-key approval state for signing requests (keyed by SHA-256 fingerprint)
-    sign_approvals: Mutex<HashMap<String, Approval>>,
+    sign_approvals: HashMap<String, Approval>,
 }
 
-impl Default for AgentState {
-    fn default() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            request_keys_approval: Mutex::new(None),
-            key_names: Mutex::new(HashMap::new()),
-            sign_approvals: Mutex::new(HashMap::new()),
-        }
-    }
+#[derive(Default)]
+struct AgentState {
+    inner: Mutex<AgentInner>,
 }
 
 impl AgentState {
+    fn lock_inner(&self) -> MutexGuard<'_, AgentInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn lock(&self) {
-        self.locked.store(true, Ordering::SeqCst);
+        self.lock_inner().locked = true;
     }
 
-    async fn approve_request_keys_for_session(&self) {
-        *self.request_keys_approval.lock().await = Some(Approval::Session);
+    fn approve_request_keys_for_session(&self) {
+        self.lock_inner().request_keys_approval = Some(Approval::Session);
     }
 
-    async fn register_key_name(&self, key: &PrivateKey, name: String) {
-        self.key_names
-            .lock()
-            .await
+    fn register_key_name(&self, key: &PrivateKey, name: String) {
+        self.lock_inner()
+            .key_names
             .insert(key_fingerprint(key), name);
     }
 
-    async fn key_name(&self, key_id: &str) -> Option<String> {
-        self.key_names.lock().await.get(key_id).cloned()
+    fn key_name(&self, key_id: &str) -> Option<String> {
+        self.lock_inner().key_names.get(key_id).cloned()
     }
 
-    async fn is_auto_approved(&self, request: UserRequest) -> bool {
-        if !self.locked.load(Ordering::SeqCst) {
-            log::debug!(
-                "Agent not locked, request automatically approved: {}",
-                request
-            );
+    fn is_auto_approved(&self, request: UserRequest, scope: Option<ApprovalScope<'_>>) -> bool {
+        let inner = self.lock_inner();
+
+        if !inner.locked {
+            log::debug!("Agent not locked, request automatically approved: {request}");
             return true;
         }
 
-        if request == UserRequest::RequestKeys
-            && self
-                .request_keys_approval
-                .lock()
-                .await
-                .is_some_and(Approval::is_active)
-        {
-            log::info!("RequestKeys already approved, not prompting.");
-            return true;
-        }
+        let approval = match scope {
+            Some(ApprovalScope::RequestKeys) => inner.request_keys_approval,
+            Some(ApprovalScope::Sign(key_id)) => inner.sign_approvals.get(key_id).copied(),
+            None => None,
+        };
 
-        false
-    }
-
-    async fn apply_response(&self, request: UserRequest, response: UserResponse) -> bool {
-        if request == UserRequest::RequestKeys
-            && let Some(approval) = Approval::from_response(response)
-        {
-            *self.request_keys_approval.lock().await = Some(approval);
-        }
-
-        response != UserResponse::Declined
-    }
-
-    async fn is_sign_auto_approved(&self, key_id: &str) -> bool {
-        if !self.locked.load(Ordering::SeqCst) {
-            log::debug!("Agent not locked, sign request automatically approved.");
-            return true;
-        }
-
-        if self
-            .sign_approvals
-            .lock()
-            .await
-            .get(key_id)
-            .copied()
-            .is_some_and(Approval::is_active)
-        {
-            log::info!("Sign request already approved, not prompting.");
+        if approval.is_some_and(Approval::is_active) {
+            log::info!("{request} already approved, not prompting.");
             return true;
         }
 
         false
     }
 
-    async fn apply_sign_response(&self, key_id: &str, response: UserResponse) -> bool {
+    fn apply_response(&self, scope: Option<ApprovalScope<'_>>, response: UserResponse) -> bool {
         if let Some(approval) = Approval::from_response(response) {
-            self.sign_approvals
-                .lock()
-                .await
-                .insert(key_id.to_owned(), approval);
+            let mut inner = self.lock_inner();
+            match scope {
+                Some(ApprovalScope::RequestKeys) => inner.request_keys_approval = Some(approval),
+                Some(ApprovalScope::Sign(key_id)) => {
+                    inner.sign_approvals.insert(key_id.to_owned(), approval);
+                }
+                None => {}
+            }
         }
 
         response != UserResponse::Declined
@@ -227,16 +202,7 @@ impl Confirmer {
         match self {
             Confirmer::Dialog { litterbox_path } => {
                 let mut cmd = Command::new(litterbox_path);
-                cmd.args([
-                    "confirm",
-                    "--request",
-                    &request.to_string(),
-                    "--lbx-name",
-                    lbx_name,
-                ]);
-                if let Some(key_name) = key_name {
-                    cmd.args(["--key-name", key_name]);
-                }
+                cmd.args(confirm::cli_args(request, lbx_name, key_name));
                 trace_arguments(cmd.as_std());
                 let output = cmd
                     .output()
@@ -270,34 +236,40 @@ struct AskAgent {
 }
 
 impl AskAgent {
-    async fn confirm_sign(&self, pk: &PrivateKey) -> bool {
-        let key_id = key_fingerprint(pk);
-
-        if self.agent_state.is_sign_auto_approved(&key_id).await {
+    async fn authorize(
+        &self,
+        request: UserRequest,
+        scope: Option<ApprovalScope<'_>>,
+        key_name: Option<&str>,
+    ) -> bool {
+        if self.agent_state.is_auto_approved(request, scope) {
             return true;
         }
 
-        let key_name = self.agent_state.key_name(&key_id).await;
         match self
             .confirmer
-            .prompt(UserRequest::Sign, &self.lbx_name, key_name.as_deref())
+            .prompt(request, &self.lbx_name, key_name)
             .await
         {
-            Some(response) => {
-                self.agent_state
-                    .apply_sign_response(&key_id, response)
-                    .await
-            }
+            Some(response) => self.agent_state.apply_response(scope, response),
             None => false,
         }
+    }
+
+    async fn confirm_sign(&self, pk: &PrivateKey) -> bool {
+        let key_id = key_fingerprint(pk);
+        let key_name = self.agent_state.key_name(&key_id);
+        self.authorize(
+            UserRequest::Sign,
+            Some(ApprovalScope::Sign(&key_id)),
+            key_name.as_deref(),
+        )
+        .await
     }
 }
 
 impl agent::server::Agent for AskAgent {
-    fn confirm(
-        self,
-        pk: std::sync::Arc<PrivateKey>,
-    ) -> Box<dyn Future<Output = (Self, bool)> + Send + Unpin> {
+    fn confirm(self, pk: Arc<PrivateKey>) -> Box<dyn Future<Output = (Self, bool)> + Send + Unpin> {
         Box::new(Box::pin(async move {
             let approved = self.confirm_sign(&pk).await;
             (self, approved)
@@ -314,15 +286,34 @@ impl agent::server::Agent for AskAgent {
             return true;
         }
 
-        if self.agent_state.is_auto_approved(request).await {
-            return true;
-        }
-
-        match self.confirmer.prompt(request, &self.lbx_name, None).await {
-            Some(response) => self.agent_state.apply_response(request, response).await,
-            None => false,
-        }
+        let scope = (request == UserRequest::RequestKeys).then_some(ApprovalScope::RequestKeys);
+        self.authorize(request, scope, None).await
     }
+}
+
+fn spawn_agent_server(
+    listener: tokio::net::UnixListener,
+    lbx_name: String,
+    confirmer: Confirmer,
+    agent_state: Arc<AgentState>,
+    ssh_sock: Option<SshSockFile>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        log::debug!("Starting SSH agent server task");
+
+        // Keep the socket guard alive so the file is not removed while serving.
+        let _ssh_sock = ssh_sock;
+
+        let _ = russh::keys::agent::server::serve(
+            tokio_stream::wrappers::UnixListenerStream::new(listener),
+            AskAgent {
+                lbx_name,
+                confirmer,
+                agent_state,
+            },
+        )
+        .await;
+    })
 }
 
 async fn register_identities(
@@ -339,9 +330,7 @@ async fn register_identities(
     let auto_approve_request_keys = keys.iter().any(|key| !key.require_confirm);
 
     for key in keys {
-        agent_state
-            .register_key_name(&key.private_key, key.name.clone())
-            .await;
+        agent_state.register_key_name(&key.private_key, key.name.clone());
 
         let constraints: &[agent::Constraint] = if key.require_confirm {
             log::info!("Registering key into agent: {}", key.name);
@@ -361,7 +350,7 @@ async fn register_identities(
     }
 
     if auto_approve_request_keys {
-        agent_state.approve_request_keys_for_session().await;
+        agent_state.approve_request_keys_for_session();
     }
 
     // Ensure the agent will now start prompting for authorization
@@ -374,34 +363,22 @@ pub async fn start_ssh_agent(lbx_name: &str, keys: &[AgentKey]) -> Result<PathBu
     let litterbox_path = litterbox_binary_path();
     let agent_state = Arc::new(AgentState::default());
 
-    let ssh_sock = SshSockFile::new(lbx_name, false)?;
+    let ssh_sock = SshSockFile::new(lbx_name)?;
     let agent_path = ssh_sock.path().to_owned();
 
-    let ssh_sock_path = ssh_sock.path();
-    log::debug!("Binding SSH socket: {:#?}", ssh_sock_path);
+    log::debug!("Binding SSH socket: {agent_path:#?}");
     let listener =
-        tokio::net::UnixListener::bind(ssh_sock_path).expect("SSH socket should be bindable");
+        tokio::net::UnixListener::bind(&agent_path).context("Failed to bind SSH agent socket")?;
 
-    let lbx_name = lbx_name.to_string();
-    let server_state = agent_state.clone();
-    tokio::spawn(async move {
-        log::debug!("Starting SSH agent server task");
+    spawn_agent_server(
+        listener,
+        lbx_name.to_owned(),
+        Confirmer::Dialog { litterbox_path },
+        agent_state.clone(),
+        Some(ssh_sock),
+    );
 
-        // We need to keep the socket object alive to prevent the file from getting deleted
-        let _ssh_sock = ssh_sock;
-
-        russh::keys::agent::server::serve(
-            tokio_stream::wrappers::UnixListenerStream::new(listener),
-            AskAgent {
-                lbx_name,
-                confirmer: Confirmer::Dialog { litterbox_path },
-                agent_state: server_state,
-            },
-        )
-        .await
-    });
-
-    log::debug!("agent_path: {:#?}", agent_path);
+    log::debug!("agent_path: {agent_path:#?}");
     register_identities(&agent_path, &agent_state, keys).await?;
 
     Ok(agent_path)
@@ -410,8 +387,7 @@ pub async fn start_ssh_agent(lbx_name: &str, keys: &[AgentKey]) -> Result<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn block_on<F: Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -431,108 +407,91 @@ mod tests {
 
     #[test]
     fn unlocked_agent_auto_approves_all_requests() {
-        block_on(async {
-            let state = AgentState::default();
-            assert!(state.is_auto_approved(UserRequest::RequestKeys).await);
-            assert!(state.is_sign_auto_approved("key-a").await);
-            assert!(state.is_auto_approved(UserRequest::AddKeys).await);
-        });
+        let state = AgentState::default();
+        assert!(state.is_auto_approved(UserRequest::RequestKeys, Some(ApprovalScope::RequestKeys)));
+        assert!(state.is_auto_approved(UserRequest::Sign, Some(ApprovalScope::Sign("key-a"))));
+        assert!(state.is_auto_approved(UserRequest::AddKeys, None));
     }
 
     #[test]
     fn locked_agent_requires_confirmation_initially() {
-        block_on(async {
-            let state = AgentState::default();
-            state.lock();
+        let state = AgentState::default();
+        state.lock();
 
-            assert!(!state.is_auto_approved(UserRequest::RequestKeys).await);
-            assert!(!state.is_sign_auto_approved("key-a").await);
-        });
+        assert!(
+            !state.is_auto_approved(UserRequest::RequestKeys, Some(ApprovalScope::RequestKeys))
+        );
+        assert!(!state.is_auto_approved(UserRequest::Sign, Some(ApprovalScope::Sign("key-a"))));
     }
 
     #[test]
     fn single_approve_and_decline_do_not_persist() {
-        block_on(async {
-            let state = AgentState::default();
-            state.lock();
+        let state = AgentState::default();
+        state.lock();
+        let scope = Some(ApprovalScope::Sign("key-a"));
 
-            assert!(
-                state
-                    .apply_sign_response("key-a", UserResponse::Approved)
-                    .await
-            );
-            assert!(!state.is_sign_auto_approved("key-a").await);
+        assert!(state.apply_response(scope, UserResponse::Approved));
+        assert!(!state.is_auto_approved(UserRequest::Sign, scope));
 
-            assert!(
-                !state
-                    .apply_sign_response("key-a", UserResponse::Declined)
-                    .await
-            );
-            assert!(!state.is_sign_auto_approved("key-a").await);
-        });
+        assert!(!state.apply_response(scope, UserResponse::Declined));
+        assert!(!state.is_auto_approved(UserRequest::Sign, scope));
     }
 
     #[test]
     fn per_key_sign_approvals_are_isolated() {
-        block_on(async {
-            let state = AgentState::default();
-            state.lock();
+        let state = AgentState::default();
+        state.lock();
 
-            assert!(
-                state
-                    .apply_sign_response("key-a", UserResponse::ApprovedFor10s)
-                    .await
-            );
-            assert!(state.is_sign_auto_approved("key-a").await);
-            assert!(!state.is_sign_auto_approved("key-b").await);
-            assert!(!state.is_auto_approved(UserRequest::RequestKeys).await);
+        assert!(state.apply_response(
+            Some(ApprovalScope::Sign("key-a")),
+            UserResponse::ApprovedFor10s
+        ));
+        assert!(state.is_auto_approved(UserRequest::Sign, Some(ApprovalScope::Sign("key-a"))));
+        assert!(!state.is_auto_approved(UserRequest::Sign, Some(ApprovalScope::Sign("key-b"))));
+        assert!(
+            !state.is_auto_approved(UserRequest::RequestKeys, Some(ApprovalScope::RequestKeys))
+        );
 
-            assert!(
-                state
-                    .apply_sign_response("key-b", UserResponse::ApprovedForSession)
-                    .await
-            );
-            assert!(state.is_sign_auto_approved("key-b").await);
-            assert!(!state.is_sign_auto_approved("key-c").await);
-        });
+        assert!(state.apply_response(
+            Some(ApprovalScope::Sign("key-b")),
+            UserResponse::ApprovedForSession
+        ));
+        assert!(state.is_auto_approved(UserRequest::Sign, Some(ApprovalScope::Sign("key-b"))));
+        assert!(!state.is_auto_approved(UserRequest::Sign, Some(ApprovalScope::Sign("key-c"))));
     }
 
     #[test]
     fn approve_request_keys_for_10s_auto_approves_request_keys_only() {
-        block_on(async {
-            let state = AgentState::default();
-            state.lock();
+        let state = AgentState::default();
+        state.lock();
 
-            assert!(
-                state
-                    .apply_response(UserRequest::RequestKeys, UserResponse::ApprovedFor10s)
-                    .await
-            );
-            assert!(state.is_auto_approved(UserRequest::RequestKeys).await);
-            assert!(!state.is_auto_approved(UserRequest::AddKeys).await);
-            assert!(!state.is_sign_auto_approved("key-a").await);
+        assert!(state.apply_response(
+            Some(ApprovalScope::RequestKeys),
+            UserResponse::ApprovedFor10s
+        ));
+        assert!(state.is_auto_approved(UserRequest::RequestKeys, Some(ApprovalScope::RequestKeys)));
+        assert!(!state.is_auto_approved(UserRequest::AddKeys, None));
+        assert!(!state.is_auto_approved(UserRequest::Sign, Some(ApprovalScope::Sign("key-a"))));
 
-            // Expired deadline stops auto-approving
-            *state.request_keys_approval.lock().await =
-                Some(Approval::Until(Instant::now() - Duration::from_secs(1)));
-            assert!(!state.is_auto_approved(UserRequest::RequestKeys).await);
-        });
+        // Expired deadline stops auto-approving
+        state.lock_inner().request_keys_approval =
+            Some(Approval::Until(Instant::now() - Duration::from_secs(1)));
+        assert!(
+            !state.is_auto_approved(UserRequest::RequestKeys, Some(ApprovalScope::RequestKeys))
+        );
     }
 
     #[test]
     fn approve_request_keys_for_session_does_not_auto_approve_sign() {
-        block_on(async {
-            let state = AgentState::default();
-            state.lock();
+        let state = AgentState::default();
+        state.lock();
 
-            assert!(
-                state
-                    .apply_response(UserRequest::RequestKeys, UserResponse::ApprovedForSession)
-                    .await
-            );
-            assert!(state.is_auto_approved(UserRequest::RequestKeys).await);
-            assert!(!state.is_sign_auto_approved("key-a").await);
-        });
+        assert!(state.apply_response(
+            Some(ApprovalScope::RequestKeys),
+            UserResponse::ApprovedForSession
+        ));
+        assert!(state.is_auto_approved(UserRequest::RequestKeys, Some(ApprovalScope::RequestKeys)));
+        assert!(!state.is_auto_approved(UserRequest::Sign, Some(ApprovalScope::Sign("key-a"))));
     }
 
     #[test]
@@ -549,10 +508,11 @@ mod tests {
             let listener =
                 tokio::net::UnixListener::bind(&sock_path).expect("test socket should bind");
 
+            type RecordedPrompts = Arc<Mutex<Vec<(UserRequest, Option<String>)>>>;
+
             let agent_state = Arc::new(AgentState::default());
-            let prompts: Arc<StdMutex<Vec<(UserRequest, Option<String>)>>> =
-                Arc::new(StdMutex::new(Vec::new()));
-            let next_response = Arc::new(StdMutex::new(UserResponse::Declined));
+            let prompts: RecordedPrompts = Arc::new(Mutex::new(Vec::new()));
+            let next_response = Arc::new(Mutex::new(UserResponse::Declined));
 
             let prompts_clone = prompts.clone();
             let next_response_clone = next_response.clone();
@@ -564,18 +524,13 @@ mod tests {
                 *next_response_clone.lock().unwrap()
             });
 
-            let server_state = agent_state.clone();
-            let server_task = tokio::spawn(async move {
-                let _ = russh::keys::agent::server::serve(
-                    tokio_stream::wrappers::UnixListenerStream::new(listener),
-                    AskAgent {
-                        lbx_name: "test-box".to_string(),
-                        confirmer: Confirmer::Callback(callback),
-                        agent_state: server_state,
-                    },
-                )
-                .await;
-            });
+            let server_task = spawn_agent_server(
+                listener,
+                "test-box".to_owned(),
+                Confirmer::Callback(callback),
+                agent_state.clone(),
+                None,
+            );
 
             let auto_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
                 .expect("Ed25519 key should generate");

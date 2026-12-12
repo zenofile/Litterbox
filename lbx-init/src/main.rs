@@ -1,5 +1,5 @@
 use clap::Parser;
-use std::env as std_env;
+use std::path::Path;
 
 mod commands;
 mod files;
@@ -14,11 +14,19 @@ struct Args {
     command: commands::Command,
 }
 
+fn is_su_invocation(arg0: &str) -> bool {
+    let bin_name = Path::new(arg0)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(arg0);
+    utils::SU_BINARIES.contains(&bin_name)
+}
+
 fn main() -> anyhow::Result<()> {
     let arg0 = std::env::args().next();
 
     if let Some(arg0) = arg0.as_deref()
-        && utils::SU_BINARIES.contains(&arg0)
+        && is_su_invocation(arg0)
     {
         eprintln!(
             "{arg0:?} is not supported inside this session. Use 'litterbox enter --root NAME' to enter as root."
@@ -28,19 +36,21 @@ fn main() -> anyhow::Result<()> {
     }
 
     let args = Args::parse();
-
-    // Configure default log level for debug and release builds.
-    if std_env::var("RUST_LOG").is_err() {
-        // SAFETY: No other threads are reading or writing to env variables.
-        unsafe {
-            #[cfg(debug_assertions)]
-            std_env::set_var("RUST_LOG", "debug");
-
-            #[cfg(not(debug_assertions))]
-            std_env::set_var("RUST_LOG", "info");
-        }
-    }
-
-    env_logger::init();
+    shared::logging::init();
     commands::run(args.command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_su_invocations_by_name_or_path() {
+        assert!(is_su_invocation("sudo"));
+        assert!(is_su_invocation("/usr/bin/sudo"));
+        assert!(is_su_invocation("doas"));
+        assert!(is_su_invocation("run0"));
+        assert!(!is_su_invocation("/lbx-init"));
+        assert!(!is_su_invocation("lbx-init"));
+    }
 }

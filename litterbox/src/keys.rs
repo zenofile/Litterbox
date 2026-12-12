@@ -7,11 +7,7 @@ use russh::keys::{
     ssh_key::LineEnding,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    io::Read,
-    path::{Path, PathBuf},
-};
-use tabled::{Table, Tabled};
+use std::{io::Read, path::Path};
 
 use crate::{agent::AgentKey, files};
 
@@ -137,28 +133,30 @@ impl Key {
     }
 }
 
-#[derive(Tabled)]
-struct KeyTableRow {
-    name: String,
-    attached_litterboxes: String,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyAttachment {
+    pub litterbox: String,
+    pub no_confirm: bool,
 }
 
-impl From<&Key> for KeyTableRow {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySummary {
+    pub name: String,
+    pub attachments: Vec<KeyAttachment>,
+}
+
+impl From<&Key> for KeySummary {
     fn from(value: &Key) -> Self {
         Self {
             name: value.name.clone(),
-            attached_litterboxes: value
+            attachments: value
                 .attached_litterboxes
                 .iter()
-                .map(|name| {
-                    if value.is_no_confirm(name) {
-                        format!("{name} (no-confirm)")
-                    } else {
-                        name.clone()
-                    }
+                .map(|name| KeyAttachment {
+                    litterbox: name.clone(),
+                    no_confirm: value.is_no_confirm(name),
                 })
-                .collect::<Vec<_>>()
-                .join(","),
+                .collect(),
         }
     }
 }
@@ -186,7 +184,7 @@ impl Keys {
         files::write_file(&path, &contents)
     }
 
-    pub fn init_default() -> Result<Self> {
+    fn init_default() -> Result<Self> {
         eprintln!("Please enter a password to encrypt your keys.");
         let password = prompt_masked_password("Password:", true)?;
         let s = Self {
@@ -233,11 +231,8 @@ impl Keys {
         Ok(keys)
     }
 
-    pub fn print_list(&self) {
-        let table_rows: Vec<KeyTableRow> = self.keys.iter().map(|c| c.into()).collect();
-        let table = Table::new(table_rows);
-
-        println!("{table}");
+    pub fn summaries(&self) -> Vec<KeySummary> {
+        self.keys.iter().map(KeySummary::from).collect()
     }
 
     pub fn change_password(&mut self) -> Result<()> {
@@ -283,6 +278,13 @@ impl Keys {
             .ok_or_else(|| anyhow!("Key \"{key_name}\" does not exist"))
     }
 
+    fn ensure_key_missing(&self, key_name: &str) -> Result<()> {
+        if self.key(key_name).is_some() {
+            bail!("Key \"{key_name}\" already exists.");
+        }
+        Ok(())
+    }
+
     /// Generate a new key, or offer to regenerate it if a key with this name already exists.
     /// Regenerating keeps the key's name and the litterboxes it is attached to.
     pub fn generate(&mut self, key_name: &str) -> Result<()> {
@@ -322,7 +324,7 @@ impl Keys {
         Ok(())
     }
 
-    pub fn add(&mut self, key_name: &str, private_key: &PrivateKey) -> Result<()> {
+    fn add(&mut self, key_name: &str, private_key: &PrivateKey) -> Result<()> {
         let password = self.prompt_password()?;
         let key = Key::new(key_name, &password, private_key);
 
@@ -331,21 +333,13 @@ impl Keys {
     }
 
     pub fn delete(&mut self, key_name: &str) -> Result<()> {
-        let mut found = false;
+        let index = self
+            .keys
+            .iter()
+            .position(|k| k.name == key_name)
+            .ok_or_else(|| anyhow!("Key \"{key_name}\" does not exist"))?;
 
-        self.keys.retain(|k| {
-            if k.name == key_name {
-                found = true;
-                false
-            } else {
-                true
-            }
-        });
-
-        if !found {
-            bail!("Key \"{key_name}\" does not exist");
-        }
-
+        self.keys.remove(index);
         self.save_to_file()?;
         eprintln!("Deleted key \"{key_name}\"");
         Ok(())
@@ -449,10 +443,14 @@ impl Keys {
             .collect()
     }
 
-    pub fn print(&self, key_name: &str, private: bool) -> Result<()> {
+    fn decrypt_key(&self, key_name: &str) -> Result<PrivateKey> {
         let key = self.require_key(key_name)?;
         let keys_password = self.prompt_password()?;
-        let decrypted = key.decrypt(&keys_password);
+        Ok(key.decrypt(&keys_password))
+    }
+
+    pub fn print(&self, key_name: &str, private: bool) -> Result<()> {
+        let decrypted = self.decrypt_key(key_name)?;
 
         let output = if private {
             key_to_openssh(&decrypted)?
@@ -460,15 +458,12 @@ impl Keys {
             decrypted.public_key().to_openssh()?.to_string()
         };
 
-        println!("{}", output);
+        println!("{output}");
         Ok(())
     }
 
     pub fn export(&self, key_name: &str, path: &Path) -> Result<()> {
-        let key = self.require_key(key_name)?;
-
-        let keys_password = self.prompt_password()?;
-        let decrypted = key.decrypt(&keys_password);
+        let decrypted = self.decrypt_key(key_name)?;
         let output = key_to_openssh(&decrypted)?;
 
         files::write_file(path, &output)?;
@@ -478,13 +473,11 @@ impl Keys {
         Ok(())
     }
 
-    pub fn import_key(&mut self, key_name: &str, file_path: PathBuf) -> Result<()> {
-        if self.key(key_name).is_some() {
-            bail!("Key \"{key_name}\" already exists. Please select a different name.");
-        }
+    pub fn import_key(&mut self, key_name: &str, file_path: &Path) -> Result<()> {
+        self.ensure_key_missing(key_name)?;
 
         let mut secret = String::new();
-        std::fs::File::open(&file_path)
+        std::fs::File::open(file_path)
             .context("When opening file path")?
             .read_to_string(&mut secret)
             .context("When reading file")?;
@@ -609,13 +602,28 @@ mod tests {
         );
         assert!(!keys.key("dev").unwrap().is_no_confirm("box1"));
 
-        // Attach second box with --no-confirm and verify table formatting
+        // Attach second box with --no-confirm and verify summary mapping
         assert_eq!(
             keys.attach_in_memory("dev", "box2", true).unwrap(),
             AttachOutcome::Attached
         );
-        let row = KeyTableRow::from(keys.key("dev").unwrap());
-        assert_eq!(row.attached_litterboxes, "box1,box2 (no-confirm)");
+        let summary = KeySummary::from(keys.key("dev").unwrap());
+        assert_eq!(
+            summary,
+            KeySummary {
+                name: "dev".to_string(),
+                attachments: vec![
+                    KeyAttachment {
+                        litterbox: "box1".to_string(),
+                        no_confirm: false,
+                    },
+                    KeyAttachment {
+                        litterbox: "box2".to_string(),
+                        no_confirm: true,
+                    },
+                ],
+            }
+        );
 
         // Detach cleans up both lists
         keys.detach_litterboxes("dev", &["box2".to_string()])

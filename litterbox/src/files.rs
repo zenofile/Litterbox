@@ -9,26 +9,24 @@ use crate::env;
 
 const APP_DIR_NAME: &str = "litterbox";
 
+fn app_path(base: Result<PathBuf>, relative_path: &str) -> Result<PathBuf> {
+    Ok(base?.join(APP_DIR_NAME).join(relative_path))
+}
+
 fn config_path(relative_path: &str) -> Result<PathBuf> {
-    Ok(env::xdg_config_home()?
-        .join(APP_DIR_NAME)
-        .join(relative_path))
+    app_path(env::xdg_config_home(), relative_path)
 }
 
 fn data_path(relative_path: &str) -> Result<PathBuf> {
-    Ok(env::xdg_data_home()?.join(APP_DIR_NAME).join(relative_path))
+    app_path(env::xdg_data_home(), relative_path)
 }
 
 fn state_path(relative_path: &str) -> Result<PathBuf> {
-    Ok(env::xdg_state_home()?
-        .join(APP_DIR_NAME)
-        .join(relative_path))
+    app_path(env::xdg_state_home(), relative_path)
 }
 
 fn runtime_path(relative_path: &str) -> Result<PathBuf> {
-    Ok(env::xdg_runtime_dir()?
-        .join(APP_DIR_NAME)
-        .join(relative_path))
+    app_path(env::xdg_runtime_dir(), relative_path)
 }
 
 pub fn dockerfile_path(lbx_name: &str) -> Result<PathBuf> {
@@ -71,6 +69,7 @@ pub fn ensure_ssh_sock_placeholder(lbx_name: &str) -> Result<()> {
 pub fn ensure_session_lock_file(lbx_name: &str) -> Result<()> {
     ensure_file_exists(&session_lock_path(lbx_name)?)
 }
+
 pub fn daemon_lock_path(lbx_name: &str) -> Result<PathBuf> {
     runtime_path(&format!("daemon-{lbx_name}.lock"))
 }
@@ -98,9 +97,7 @@ pub fn daemon_log_path(lbx_name: &str) -> Result<PathBuf> {
 
 pub fn daemon_log_file(lbx_name: &str) -> Result<File> {
     let path = daemon_log_path(lbx_name)?;
-    let output_dir = path.parent().expect("Path should have parent.");
-
-    fs::create_dir_all(output_dir)?;
+    ensure_parent_dir(&path)?;
 
     File::create(&path).context("Could not create daemon log file")
 }
@@ -218,9 +215,18 @@ pub fn pipewire_socket_path() -> Result<PathBuf> {
     Ok(xdg_runtime_dir)
 }
 
+pub fn ensure_parent_dir(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {parent:?}"))?;
+    }
+    Ok(())
+}
+
 pub fn write_file(path: &Path, contents: &str) -> Result<()> {
-    let output_dir = path.parent().expect("Path should have parent.");
-    fs::create_dir_all(output_dir)?;
+    ensure_parent_dir(path)?;
     fs::write(path, contents)?;
     Ok(())
 }
@@ -234,20 +240,14 @@ pub struct SshSockFile {
 }
 
 impl SshSockFile {
-    pub fn new(lbx_name: &str, create_empty_placeholder: bool) -> Result<Self> {
+    pub fn new(lbx_name: &str) -> Result<Self> {
         let path = ssh_sock_path(lbx_name)?;
-        let path_ref = &path;
 
-        if fs::exists(path_ref)? {
-            log::warn!("Deleting old SSH socket: {:#?}", path_ref);
-            fs::remove_file(path_ref)?;
+        if fs::exists(&path)? {
+            log::warn!("Deleting old SSH socket: {path:#?}");
+            fs::remove_file(&path)?;
         } else {
-            let ssh_dir = path_ref.parent().expect("SSH path should have parent.");
-            fs::create_dir_all(ssh_dir)?;
-
-            if create_empty_placeholder {
-                fs::File::create(path_ref)?;
-            }
+            ensure_parent_dir(&path)?;
         }
 
         Ok(Self { path })

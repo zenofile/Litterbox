@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Args;
 use std::io::{Read, stdin};
 
-use crate::daemon;
+use crate::{daemon, utils};
 
 /// Run daemon (for internal use)
 #[derive(Args, Debug)]
@@ -17,11 +17,6 @@ impl Command {
         stdin().read_to_string(&mut password)?;
         let password = password.trim();
 
-        // We wait to create the runtime here since only this one command depends on it.
-        tokio::runtime::Runtime::new()
-            .expect("Tokio runtime should start")
-            .block_on(daemon::run(&self.name, password))?;
-
-        Ok(())
+        utils::block_on(daemon::run(&self.name, password))
     }
 }

@@ -49,3 +49,13 @@ where
 
     Ok(())
 }
+
+/// Run an async future to completion on a dedicated Tokio runtime.
+///
+/// Only the `daemon` and `enter` commands need Tokio, so creating the runtime
+/// on demand avoids startup overhead for other CLI subcommands.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    tokio::runtime::Runtime::new()
+        .expect("Tokio runtime should start")
+        .block_on(future)
+}

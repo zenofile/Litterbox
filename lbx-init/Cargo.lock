@@ -238,7 +238,6 @@ version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",
- "env_logger",
  "landlock",
  "log",
  "nix",
@@ -369,6 +368,7 @@ version = "0.6.7"
 dependencies = [
  "anyhow",
  "clap",
+ "env_logger",
 ]
 
 [[package]]
