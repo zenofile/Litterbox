@@ -1,31 +1,25 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use inquire::Confirm;
-use log::info;
-use log::{debug, warn};
+use log::{debug, info, warn};
 use nix::unistd::{getgid, getuid};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
+use shared::entrypoint::CommonEntrypointOptions;
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
 
 use crate::{
-    env,
-    files::{self, SshSockFile},
-    keys::Keys,
-    mounts,
+    env, files, mounts,
     settings::LitterboxSettings,
-    utils::{extract_stdout, podman_name, trace_arguments},
-};
-use crate::{
-    files::{dockerfile_path, write_file},
-    template::Template,
+    utils::{extract_stdout, trace_arguments},
 };
 
 const LBX_USER: &str = "user";
+const LABEL_NAME: &str = "work.litterbox.name";
+const LABEL_SETTINGS: &str = "work.litterbox.settings";
+const LABEL_SHARED: &str = "work.litterbox.shared";
 
 /// Represents the GPU device configuration for the container
 enum GpuDevice {
@@ -79,6 +73,20 @@ pub struct ContainerLabels {
     pub shared: Option<String>,
 }
 
+impl ContainerLabels {
+    pub fn matches_settings(&self, settings: &LitterboxSettings) -> bool {
+        self.settings.as_deref() == Some(settings.fingerprint().as_str())
+    }
+
+    pub fn is_shared_ready(&self) -> bool {
+        self.shared.as_deref() == Some(mounts::SHARED_MOUNT_LABEL)
+    }
+
+    pub fn is_shared_configured(&self) -> bool {
+        self.shared.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -116,8 +124,22 @@ pub struct Container {
     pub state: ContainerState,
 }
 
-#[derive(Deserialize, Debug)]
-pub struct Containers(pub Vec<Container>);
+impl Container {
+    pub fn is_running(&self) -> bool {
+        self.state == ContainerState::Running
+    }
+
+    pub fn primary_name(&self) -> Result<&str> {
+        if self.names.len() > 1 {
+            warn!("Litterbox container has more than one name. The first one will be used.");
+        }
+
+        self.names
+            .first()
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("Container for '{}' has no name", self.labels.name))
+    }
+}
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Image {
@@ -129,44 +151,71 @@ pub struct Image {
     pub names: Vec<String>,
 }
 
-#[derive(Deserialize, Debug)]
-struct Images(Vec<Image>);
+impl Image {
+    pub fn primary_name(&self) -> Result<&str> {
+        if self.names.len() > 1 {
+            warn!("Image for Litterbox had more than one name. The first one will be used.");
+        }
 
-pub fn get_containers() -> Result<Containers> {
+        self.names
+            .first()
+            .map(String::as_str)
+            .ok_or_else(|| anyhow!("Image '{}' has no name", self.id))
+    }
+}
+
+pub struct ExecOptions {
+    pub interactive: bool,
+    pub tty: bool,
+    pub workdir: Option<PathBuf>,
+    pub allow_paths: Vec<PathBuf>,
+    pub env_vars: Vec<String>,
+    pub additional_flags: Vec<String>,
+    pub opts: CommonEntrypointOptions,
+}
+
+fn podman_json<T: DeserializeOwned>(args: &[&str]) -> Result<T> {
     let mut cmd = Command::new("podman");
-    cmd.args([
-        "ps",
-        "--all",
-        "--format",
-        "json",
-        "--filter",
-        "label=work.litterbox.name",
-    ]);
+    cmd.args(args);
     trace_arguments(&cmd);
-    let output = cmd.output().context("Failed to run 'podman' command")?;
-
+    let output = cmd.output().context("Failed to run podman command")?;
     let stdout = extract_stdout(&output)?;
     Ok(serde_json::from_str(stdout)?)
 }
 
-pub fn get_containers_by_name(lbx_name: &str) -> Result<Containers> {
-    let mut cmd = Command::new("podman");
-    cmd.args([
-        "ps",
-        "--all",
-        "--format",
-        "json",
-        "--filter",
-        &format!("label=work.litterbox.name={lbx_name}"),
-    ]);
-    trace_arguments(&cmd);
-    let output = cmd.output().context("Failed to run podman command")?;
+fn run_podman(cmd: &mut Command) -> Result<()> {
+    trace_arguments(cmd);
+    let child = cmd.spawn().context("Failed to run podman command")?;
+    wait_for_podman(child)
+}
 
-    Ok(serde_json::from_str(extract_stdout(&output)?)?)
+fn list_containers(filter: &str) -> Result<Vec<Container>> {
+    podman_json(&["ps", "--all", "--format", "json", "--filter", filter])
+}
+
+fn push_volume(
+    cmd: &mut Command,
+    host: impl AsRef<OsStr>,
+    container: impl AsRef<OsStr>,
+    options: Option<&str>,
+) {
+    let mut spec = OsString::from(host.as_ref());
+    spec.push(":");
+    spec.push(container.as_ref());
+    if let Some(opts) = options {
+        spec.push(":");
+        spec.push(opts);
+    }
+
+    cmd.arg("--volume").arg(spec);
+}
+
+pub fn get_containers() -> Result<Vec<Container>> {
+    list_containers(&format!("label={LABEL_NAME}"))
 }
 
 pub fn get_container(lbx_name: &str) -> Result<Option<Container>> {
-    let mut containers = get_containers_by_name(lbx_name)?.0;
+    let mut containers = list_containers(&format!("label={LABEL_NAME}={lbx_name}"))?;
 
     match containers.len() {
         0 => Ok(None),
@@ -176,33 +225,26 @@ pub fn get_container(lbx_name: &str) -> Result<Option<Container>> {
 }
 
 pub fn is_container_running(lbx_name: &str) -> Result<bool> {
-    let containers = get_containers_by_name(lbx_name)?.0;
+    let containers = list_containers(&format!("label={LABEL_NAME}={lbx_name}"))?;
 
-    Ok(containers
-        .first()
-        .is_some_and(|c| c.state == ContainerState::Running))
+    Ok(containers.first().is_some_and(Container::is_running))
 }
 
 pub fn get_image(lbx_name: &str) -> Result<Option<Image>> {
-    let mut cmd = Command::new("podman");
-    cmd.args([
+    let filter = format!("label={LABEL_NAME}={lbx_name}");
+    let mut images: Vec<Image> = podman_json(&[
         "image",
         "ls",
         "--all",
         "--format",
         "json",
         "--filter",
-        &format!("label=work.litterbox.name={lbx_name}"),
+        &filter,
         "--filter",
         // Avoid dangling images that are left behind when an image gets
         // rebuilt.
         "dangling=false",
-    ]);
-    trace_arguments(&cmd);
-    let output = cmd.output().context("Failed to run podman command")?;
-
-    let stdout = extract_stdout(&output)?;
-    let Images(mut images) = serde_json::from_str(stdout)?;
+    ])?;
 
     // `podman image ls --all` also reports untagged images, such as the
     // parents left behind by `podman commit`. They inherit the Litterbox label
@@ -230,136 +272,38 @@ pub fn validate_container_prerequisites() -> Result<()> {
 
     Ok(())
 }
-/// Commit the container's filesystem to `image_name` so that changes made
-/// inside the container survive the re-creation needed to apply new settings.
-pub fn commit_container(container_id: &str, image_name: &str) -> Result<()> {
-    let mut cmd = Command::new("podman");
-    cmd.args(["commit", container_id, image_name]);
-    trace_arguments(&cmd);
-    let child = cmd.spawn().context("Failed to run podman command")?;
-    wait_for_podman(child)?;
 
-    info!("Committed container state to '{image_name}'.");
-    Ok(())
-}
-
-pub fn define_litterbox(lbx_name: &str) -> anyhow::Result<()> {
-    let dockerfile = dockerfile_path(lbx_name)?;
-
-    if dockerfile.exists() {
-        bail!("Dockerfile already exists at {dockerfile:?}");
-    }
-
-    let template = Template::select("Choose a template:").prompt()?;
-
-    write_file(dockerfile.as_path(), template.contents())?;
-    info!("Default Dockerfile written to {dockerfile:?}");
-
-    Ok(())
-}
-
-pub fn build_image(lbx_name: &str) -> Result<()> {
-    let image_name = match get_image(lbx_name)? {
-        Some(details) => {
-            assert!(!details.names.is_empty(), "All images should have a name.");
-            if details.names.len() > 1 {
-                warn!("Image for Litterbox had more than one name. The first one will be used.");
-            }
-
-            eprintln!("An image for this Litterbox already exists.");
-            if Confirm::new("Would you like to rebuild the image?")
-                .with_default(true)
-                .prompt()?
-            {
-                eprintln!("The image will now be rebuilt!");
-            } else {
-                eprintln!("The existing image will be re-used!");
-
-                // Exit the whole function since we don't need to do anything more
-                return Ok(());
-            }
-            details.names[0].clone()
-        }
-
-        None => podman_name(lbx_name),
-    };
-
-    let dockerfile_path = files::dockerfile_path(lbx_name)?;
-
-    if !dockerfile_path.exists() {
-        info!("{dockerfile_path:?} does not exist.");
-        // Ask the user right away for convenience. They can always CTRL + C
-        define_litterbox(lbx_name)?;
-    }
-
+pub fn build_image(lbx_name: &str, image_name: &str, dockerfile_path: &Path) -> Result<()> {
     let mut cmd = Command::new("podman");
     cmd.args([
         "build",
         "--build-arg",
-        &format!("USER={}", LBX_USER),
+        &format!("USER={LBX_USER}"),
         "--build-arg",
         &format!("UID={}", getuid().as_raw()),
         "--build-arg",
         &format!("GID={}", getgid().as_raw()),
         "--tag",
-        &image_name,
+        image_name,
         "--label",
-        &format!("work.litterbox.name={lbx_name}"),
+        &format!("{LABEL_NAME}={lbx_name}"),
         "--file",
-        dockerfile_path.to_str().expect("Invalid dockerfile_path."),
     ]);
-    trace_arguments(&cmd);
-    let child = cmd.spawn().context("Failed to run podman command")?;
+    cmd.arg(dockerfile_path);
+    run_podman(&mut cmd)?;
 
-    wait_for_podman(child)?;
     info!("Built image named {image_name}.");
     Ok(())
 }
 
-pub fn build_litterbox(lbx_name: &str) -> Result<()> {
-    let image_details = get_image(lbx_name)?
-        .ok_or_else(|| anyhow!("No image found for '{lbx_name}'. Run `litterbox build` first."))?;
-    let image_id = image_details.id;
-    let container_name = match get_container(lbx_name)? {
-        Some(mut details) => {
-            assert!(
-                !details.names.is_empty(),
-                "All containers should have a name."
-            );
+/// Commit the container's filesystem to `image_name` so that changes made
+/// inside the container survive the re-creation needed to apply new settings.
+pub fn commit_container(container_id: &str, image_name: &str) -> Result<()> {
+    let mut cmd = Command::new("podman");
+    cmd.args(["commit", container_id, image_name]);
+    run_podman(&mut cmd)?;
 
-            if details.names.len() > 1 {
-                warn!("Litterbox container has more than one name. The first one will be used.");
-            }
-
-            eprintln!("A container for this Litterbox already exists.");
-
-            if Confirm::new("Would you like to replace this container?")
-                .with_default(true)
-                .prompt()?
-            {
-                details.names.swap_remove(0)
-            } else {
-                return Err(anyhow!("Cannot build without replacing container"));
-            }
-        }
-
-        None => podman_name(lbx_name),
-    };
-
-    let _ssh_sock = SshSockFile::new(lbx_name, true)?;
-    let settings = LitterboxSettings::load_or_prompt(lbx_name)?;
-
-    let session_lock_file_path = files::session_lock_path(lbx_name)?;
-
-    if let Some(parent) = session_lock_file_path.parent() {
-        fs::create_dir_all(parent)
-            .context("Failed to create session lock file parent directory")?;
-    }
-
-    fs::File::create(&session_lock_file_path).context("Failed to create session lock file")?;
-
-    create_container(lbx_name, &container_name, &image_id, &settings)?;
-
+    info!("Committed container state to '{image_name}'.");
     Ok(())
 }
 
@@ -378,7 +322,7 @@ pub fn create_container(
     // --userns=keep-id is used, so this is fine to be used in the container.
     let uid = getuid();
 
-    let rt_dir = PathBuf::from(&format!("/run/user/{uid}"));
+    let rt_dir = PathBuf::from(format!("/run/user/{uid}"));
     let wayland_display = env::wayland_display()?;
     let host_rt_dir = env::xdg_runtime_dir()?;
 
@@ -422,15 +366,15 @@ pub fn create_container(
     cmd.args(["--env", "XDG_SESSION_TYPE=wayland"]);
     cmd.args(["--env", &format!("WAYLAND_DISPLAY={wayland_display}")]);
     cmd.args(["--hostname", &format!("lbx-{lbx_name}")]);
-    cmd.args(["--label", &format!("work.litterbox.name={lbx_name}")]);
+    cmd.args(["--label", &format!("{LABEL_NAME}={lbx_name}")]);
     cmd.args([
         "--label",
-        &format!("work.litterbox.settings={}", settings.fingerprint()),
+        &format!("{LABEL_SETTINGS}={}", settings.fingerprint()),
     ]);
     cmd.args([
         "--label",
         &format!(
-            "work.litterbox.shared={}",
+            "{LABEL_SHARED}={}",
             if shared_propagation_ready {
                 mounts::SHARED_MOUNT_LABEL
             } else {
@@ -444,57 +388,44 @@ pub fn create_container(
     cmd.args(["--userns", "keep-id"]);
 
     // The `wait` command uses it to know when it can exit.
-    let mut session_lock_mount = session_lock_file_path.into_os_string();
-    session_lock_mount.push(":/session.lock:ro");
-
-    cmd.arg("--volume");
-    cmd.arg(session_lock_mount);
-
-    let mut entrypoint_bin_mount = env::lbx_init_binary_path().into_os_string();
-    entrypoint_bin_mount.push(":/lbx-init:ro");
-
-    cmd.arg("--volume");
-    cmd.arg(entrypoint_bin_mount);
-
-    let mut ssh_sock_mount = ssh_sock_path.as_os_str().to_owned();
-    ssh_sock_mount.push(":");
-    ssh_sock_mount.push(&rt_dir);
-    ssh_sock_mount.push("/ssh-agent.sock");
-
-    cmd.arg("--volume");
-    cmd.arg(ssh_sock_mount);
-
-    let mut wayland_display_mount = OsString::from(&host_rt_dir);
-    wayland_display_mount.push("/");
-    wayland_display_mount.push(&wayland_display);
-    wayland_display_mount.push(":");
-    wayland_display_mount.push(&rt_dir);
-    wayland_display_mount.push("/");
-    wayland_display_mount.push(&wayland_display);
-
-    cmd.arg("--volume");
-    cmd.arg(wayland_display_mount);
-
-    let mut home_mount = lbx_home_path.into_os_string();
-    home_mount.push(":/home/");
-    home_mount.push(LBX_USER);
-
-    cmd.arg("--volume");
-    cmd.arg(home_mount);
+    push_volume(
+        &mut cmd,
+        &session_lock_file_path,
+        "/session.lock",
+        Some("ro"),
+    );
+    push_volume(
+        &mut cmd,
+        env::lbx_init_binary_path(),
+        "/lbx-init",
+        Some("ro"),
+    );
+    push_volume(
+        &mut cmd,
+        &ssh_sock_path,
+        rt_dir.join("ssh-agent.sock"),
+        None,
+    );
+    push_volume(
+        &mut cmd,
+        host_rt_dir.join(&wayland_display),
+        rt_dir.join(&wayland_display),
+        None,
+    );
+    push_volume(&mut cmd, &lbx_home_path, format!("/home/{LBX_USER}"), None);
 
     // Project directories are bind mounted below this directory on the host
     // and propagate into the container.
-    let mut shared_mount = lbx_shared_host_path.into_os_string();
-    shared_mount.push(":");
-    shared_mount.push(mounts::CONTAINER_SHARED_DIR);
-    shared_mount.push(if shared_propagation_ready {
-        ":ro,rslave"
-    } else {
-        ":ro"
-    });
-
-    cmd.arg("--volume");
-    cmd.arg(shared_mount);
+    push_volume(
+        &mut cmd,
+        &lbx_shared_host_path,
+        mounts::CONTAINER_SHARED_DIR,
+        Some(if shared_propagation_ready {
+            "ro,rslave"
+        } else {
+            "ro"
+        }),
+    );
 
     match GpuDevice::try_detect() {
         Some(dev) => {
@@ -509,14 +440,13 @@ pub fn create_container(
     }
 
     if settings.expose_pipewire {
-        let mut pipewire_mount = files::pipewire_socket_path()?.into_os_string();
-        pipewire_mount.push(":");
-        pipewire_mount.push(rt_dir);
-        pipewire_mount.push("/pipewire-0");
-
         debug!("Appending PipeWire socket args");
-        cmd.arg("--volume");
-        cmd.arg(pipewire_mount);
+        push_volume(
+            &mut cmd,
+            files::pipewire_socket_path()?,
+            rt_dir.join("pipewire-0"),
+            None,
+        );
     }
 
     if settings.support_tuntap {
@@ -575,148 +505,193 @@ pub fn create_container(
     // It's best to have the image as the final argument
     cmd.arg(image);
 
-    trace_arguments(&cmd);
-    let child = cmd.spawn().context("Failed to run podman command")?;
-    wait_for_podman(child)?;
+    run_podman(&mut cmd)?;
 
     info!("Created container '{container_name}'.");
     Ok(())
 }
 
-pub fn start_daemon(lbx_name: &str) -> Result<(), anyhow::Error> {
-    let keys = Keys::load()?;
-    let password = keys.password_if_needed(lbx_name)?;
-    let log_file_out = files::daemon_log_file(lbx_name)?;
-    let log_file_err = log_file_out.try_clone()?;
-    let mut cmd = Command::new(env::litterbox_binary_path());
+/// Commit a stopped container's filesystem back to its image and recreate the
+/// container with `settings`.
+pub fn recreate_container(
+    lbx_name: &str,
+    container: &Container,
+    settings: &LitterboxSettings,
+) -> Result<Container> {
+    let container_name = container.primary_name()?.to_owned();
+    let image = get_image(lbx_name)?.ok_or_else(|| anyhow!("No image found for '{lbx_name}'"))?;
+    let image_name = image.primary_name()?.to_owned();
 
-    cmd.args(["daemon", lbx_name]);
-    cmd.stdin(Stdio::piped());
-    cmd.stdout(Stdio::from(log_file_out));
-    cmd.stderr(Stdio::from(log_file_err));
+    // Check before committing so that a missing build artifact does not retag
+    // the image for nothing.
+    validate_container_prerequisites()?;
 
-    let mut child = cmd.spawn().context("Failed to run Litterbox daemon")?;
+    // Preserve changes made inside the container (outside the bind-mounted
+    // home directory) before the container is replaced.
+    commit_container(&container.id, &image_name)?;
 
-    if let Some(pwd) = password
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        use std::io::Write;
+    create_container(lbx_name, &container_name, &image_name, settings)?;
 
-        stdin
-            .write_all(pwd.as_bytes())
-            .context("Failed to write password to daemon")?;
-    }
-
-    Ok(())
+    get_container(lbx_name)?.ok_or_else(|| anyhow!("No container found for '{lbx_name}'"))
 }
 
-pub fn delete_litterbox(lbx_name: &str) -> Result<()> {
-    let container =
-        get_container(lbx_name)?.ok_or_else(|| anyhow!("No container found for {}", lbx_name))?;
-    let container_id = container.id;
-
-    let should_delete = Confirm::new("Are you sure you want to delete this Litterbox?")
-        .with_default(false)
-        .with_help_message(
-            "This operation cannot be undone and will delete all data/state outside the home directory.",
-        )
-        .prompt();
-
-    if !should_delete.is_ok_and(|x| x) {
-        eprintln!("Okay, the Litterbox won't be deleted!");
-        return Ok(());
-    }
-
+pub fn start_container(container_id: &str) -> Result<()> {
     let mut cmd = Command::new("podman");
-    cmd.args(["rm", &container_id]);
-    trace_arguments(&cmd);
-    let child = cmd.spawn().context("Failed to run podman command")?;
+    cmd.stdout(Stdio::null());
+    cmd.args(["start", container_id]);
+    run_podman(&mut cmd)
+}
 
-    wait_for_podman(child)?;
+pub fn remove_container(container_id: &str) -> Result<()> {
+    let mut cmd = Command::new("podman");
+    cmd.args(["rm", container_id]);
+    run_podman(&mut cmd)?;
+
     info!("Container for Litterbox deleted!");
+    Ok(())
+}
 
-    let image_details =
-        get_image(lbx_name)?.ok_or_else(|| anyhow!("No image found for {}", lbx_name))?;
+pub fn remove_image(image_id: &str) -> Result<()> {
     let mut cmd = Command::new("podman");
-    cmd.args(["image", "rm", &image_details.id]);
-    trace_arguments(&cmd);
-    let child = cmd.spawn().context("Failed to run podman command")?;
+    cmd.args(["image", "rm", image_id]);
+    run_podman(&mut cmd)?;
 
-    wait_for_podman(child)?;
     info!("Image for Litterbox deleted!");
+    Ok(())
+}
 
-    // The container is gone, so the project mounts can be removed. This is
-    // best-effort: failing to clean up the host mounts must not prevent the
-    // rest of the deletion from succeeding.
-    let cleanup = mounts::lock(lbx_name).and_then(|_lock| mounts::cleanup_all(lbx_name));
-    if let Err(cause) = cleanup {
-        warn!("Failed to clean up dynamic project mounts: {cause:#}");
+pub async fn exec_entrypoint(container_id: &str, options: ExecOptions) -> Result<()> {
+    use tokio::process::Command;
+
+    let mut exec_cmd = Command::new("podman");
+    exec_cmd.arg("exec");
+
+    // Assume -t if we are launching the login shell
+    if options.tty || options.opts.command.is_none() {
+        exec_cmd.arg("--tty");
     }
 
-    if let Ok(path) = files::mount_lock_path(lbx_name) {
-        let _ = fs::remove_file(path);
+    // Assume -i if we are launching the login shell
+    if options.interactive || options.opts.command.is_none() {
+        exec_cmd.arg("--interactive");
     }
 
-    let home_path = files::lbx_home_path(lbx_name)?;
-    if home_path.exists() {
-        let should_delete_home =
-            Confirm::new("Do you want to delete the home directory for this Litterbox?")
-                .with_default(false)
-                .with_help_message(&format!("This will delete {home_path:?}"))
-                .prompt();
+    if let Some(workdir) = options.workdir {
+        exec_cmd.arg("--workdir").arg(workdir);
+    }
 
-        match should_delete_home {
-            Ok(true) => {
-                fs::remove_dir_all(&home_path)?;
-                info!("Home directory deleted!");
-            }
-            _ => {
-                eprintln!("Skipping home directory deletion.");
-            }
+    // We always start as root but drop permissions later if needed
+    exec_cmd.args(["--user", "root"]);
+
+    for env_var in options.env_vars {
+        exec_cmd.args(["--env", &env_var]);
+    }
+
+    for flag in options.additional_flags {
+        exec_cmd.arg(flag);
+    }
+
+    exec_cmd.args([
+        container_id,
+        "/lbx-init",
+        "entrypoint",
+        "--uid",
+        &getuid().to_string(),
+        "--gid",
+        &getgid().to_string(),
+        "--wait",
+        &options.opts.wait.to_string(),
+    ]);
+
+    // Mounted project directories live outside the container's home mount, so
+    // Landlock needs an explicit rule for each one.
+    for path in options.allow_paths {
+        exec_cmd.arg("--allow").arg(path);
+    }
+
+    // The entrypoint is responsible for dropping root if needed
+    if options.opts.root {
+        exec_cmd.arg("--root");
+    }
+
+    if let Some(command) = options.opts.command {
+        exec_cmd.arg("--").arg(command).args(options.opts.args);
+    }
+
+    trace_arguments(exec_cmd.as_std());
+    let mut exec_child = exec_cmd.spawn().context("Failed to run podman command")?;
+    debug!("Entering Litterbox...");
+
+    tokio::select! {
+        _ = wait_for_podman_async(&mut exec_child) => {}
+        _ = tokio::signal::ctrl_c() => {
+            let _ = exec_child.kill().await;
         }
     }
 
-    let dockerfile_path = files::dockerfile_path(lbx_name)?;
-    let settings_path = files::settings_path(lbx_name)?;
-    if dockerfile_path.exists() || settings_path.exists() {
-        let should_delete_definition =
-            Confirm::new("Do you want to delete the definition files for this Litterbox?")
-                .with_default(false)
-                .with_help_message("This will delete the Dockerfile and settings file")
-                .prompt();
-
-        if should_delete_definition.is_ok_and(|x| x) {
-            fs::remove_file(&dockerfile_path)
-                .inspect(|_| info!("Dockerfile deleted!"))
-                .or_else(|cause| {
-                    (cause.kind() == ErrorKind::NotFound)
-                        .then_some(())
-                        .ok_or(cause)
-                })?;
-
-            fs::remove_file(&settings_path)
-                .inspect(|_| info!("Settings file deleted!"))
-                .or_else(|cause| {
-                    (cause.kind() == ErrorKind::NotFound)
-                        .then_some(())
-                        .ok_or(cause)
-                })?;
-        } else {
-            eprintln!("Skipping definition file deletion.");
-        }
-    }
+    debug!("Exited Litterbox");
 
     Ok(())
 }
 
-pub fn wait_for_podman(mut child: Child) -> Result<()> {
+fn wait_for_podman(mut child: Child) -> Result<()> {
     let res = child.wait().context("Failed to run podman command")?;
     ensure!(res.success(), "Podman command failed");
     Ok(())
 }
 
-pub async fn wait_for_podman_async(child: &mut tokio::process::Child) -> Result<()> {
+async fn wait_for_podman_async(child: &mut tokio::process::Child) -> Result<()> {
     let res = child.wait().await.context("Failed to run podman command")?;
     ensure!(res.success(), "Podman command failed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_volume_formats_with_and_without_options() {
+        let mut cmd = Command::new("podman");
+        push_volume(&mut cmd, "/host/a", "/container/a", None);
+        push_volume(&mut cmd, "/host/b", "/container/b", Some("ro,rslave"));
+
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("--volume"),
+                OsStr::new("/host/a:/container/a"),
+                OsStr::new("--volume"),
+                OsStr::new("/host/b:/container/b:ro,rslave"),
+            ]
+        );
+    }
+
+    #[test]
+    fn container_labels_helpers_reflect_shared_state() {
+        let legacy = ContainerLabels {
+            name: "dev".into(),
+            settings: None,
+            shared: None,
+        };
+        assert!(!legacy.is_shared_configured());
+        assert!(!legacy.is_shared_ready());
+
+        let configured = ContainerLabels {
+            name: "dev".into(),
+            settings: None,
+            shared: Some(mounts::SHARED_MOUNT_CONFIGURED.into()),
+        };
+        assert!(configured.is_shared_configured());
+        assert!(!configured.is_shared_ready());
+
+        let ready = ContainerLabels {
+            name: "dev".into(),
+            settings: None,
+            shared: Some(mounts::SHARED_MOUNT_LABEL.into()),
+        };
+        assert!(ready.is_shared_configured());
+        assert!(ready.is_shared_ready());
+    }
 }

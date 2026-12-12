@@ -4,7 +4,7 @@ use clap::{Args, ValueEnum};
 use std::{ffi::OsString, fmt::Display};
 
 // If you add a new field, make sure to pass it inside the container in
-// `container_exec_entrypoint`.
+// `podman::exec_entrypoint`.
 #[derive(Args, Debug)]
 pub struct CommonEntrypointOptions {
     /// Run as root instead of dropping privileges.

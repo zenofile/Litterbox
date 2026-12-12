@@ -1,22 +1,42 @@
 use anyhow::{Context, Result};
 use log::info;
-use nix::sys::signal::kill;
 use nix::unistd::Pid;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
 
-use crate::files;
-use crate::keys::Keys;
-use crate::podman::is_container_running;
+use crate::{agent, env, files, keys::Keys, podman::is_container_running};
+
+pub fn start(lbx_name: &str) -> Result<()> {
+    let keys = Keys::load()?;
+    let password = keys.password_if_needed(lbx_name)?;
+    let log_file_out = files::daemon_log_file(lbx_name)?;
+    let log_file_err = log_file_out.try_clone()?;
+
+    let mut cmd = Command::new(env::litterbox_binary_path());
+    cmd.args(["daemon", lbx_name]);
+    cmd.stdin(Stdio::piped());
+    cmd.stdout(Stdio::from(log_file_out));
+    cmd.stderr(Stdio::from(log_file_err));
+
+    let mut child = cmd.spawn().context("Failed to run Litterbox daemon")?;
+
+    if let Some(pwd) = password
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin
+            .write_all(pwd.as_bytes())
+            .context("Failed to write password to daemon")?;
+    }
+
+    Ok(())
+}
 
 pub async fn run(lbx_name: &str, password: &str) -> Result<()> {
     let daemon_lock = files::daemon_lock_path(lbx_name)?;
 
     if daemon_lock.exists() {
-        let pid_str =
-            std::fs::read_to_string(&daemon_lock).context("Failed to read daemon lock file")?;
-
-        if let Ok(pid) = pid_str.trim().parse().map(Pid::from_raw)
-            && kill(pid, None).is_ok()
-        {
+        if read_live_pid(&daemon_lock).is_some() {
             info!("Daemon already running for {}", lbx_name);
             return Ok(());
         }
@@ -30,14 +50,15 @@ pub async fn run(lbx_name: &str, password: &str) -> Result<()> {
         .context("Failed to write daemon lock file")?;
 
     let keys = Keys::load()?;
-    keys.start_ssh_server(lbx_name, password).await?;
+    let agent_keys = keys.decrypt_attached_keys(lbx_name, password);
+    agent::start_ssh_agent(lbx_name, &agent_keys).await?;
 
-    let session_path = files::session_lock_path(lbx_name)?;
+    let session_lock = files::SessionLockFile::for_litterbox(lbx_name)?;
 
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
 
-        files::cleanup_dead_pids_from_session_lockfile(&session_path)?;
+        session_lock.cleanup_dead_pids()?;
 
         if !is_container_running(lbx_name)? {
             info!("Container no longer running, daemon will stop.");
@@ -45,9 +66,10 @@ pub async fn run(lbx_name: &str, password: &str) -> Result<()> {
         }
     }
 
-    if session_path.exists() {
+    if files::remove_file_if_exists(session_lock.path())
+        .context("Failed to remove session lock file")?
+    {
         info!("Cleaning up session lockfile.");
-        std::fs::remove_file(&session_path).context("Failed to remove session lock file")?;
     }
 
     std::fs::remove_file(&daemon_lock).context("Failed to remove daemon lock file")?;
@@ -57,10 +79,12 @@ pub async fn run(lbx_name: &str, password: &str) -> Result<()> {
 
 pub fn is_running(lbx_name: &str) -> Result<bool> {
     let daemon_lock = files::daemon_lock_path(lbx_name)?;
+    Ok(read_live_pid(&daemon_lock).is_some())
+}
 
-    std::fs::read_to_string(&daemon_lock)
+fn read_live_pid(lock_path: &Path) -> Option<Pid> {
+    std::fs::read_to_string(lock_path)
         .ok()
         .and_then(|pid| pid.trim().parse().map(Pid::from_raw).ok())
-        .map(|pid| Ok(kill(pid, None).is_ok()))
-        .unwrap_or(Ok(false))
+        .filter(|&pid| files::is_pid_alive(pid))
 }

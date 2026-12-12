@@ -57,7 +57,7 @@ impl ConfirmationDialog<'_> {
                     self.add_response_button(ui, "Decline", UserResponse::Declined, col_w);
                 });
 
-                if has_extended_approvals(self.user_request) {
+                if self.user_request.supports_extended_approvals() {
                     ui.horizontal(|ui| {
                         self.add_response_button(
                             ui,
@@ -86,17 +86,13 @@ impl eframe::App for ConfirmationDialog<'_> {
     }
 }
 
-fn has_extended_approvals(user_request: &UserRequest) -> bool {
-    matches!(user_request, UserRequest::RequestKeys | UserRequest::Sign)
-}
-
-fn dialog_inner_size(user_request: &UserRequest, has_key_name: bool) -> egui::Vec2 {
+fn dialog_inner_size(user_request: UserRequest, has_key_name: bool) -> egui::Vec2 {
     let width = 296.0;
     let mut height = 374.0;
     if has_key_name {
         height += 21.0;
     }
-    if has_extended_approvals(user_request) {
+    if user_request.supports_extended_approvals() {
         height += 26.0;
     }
     egui::vec2(width, height)
@@ -107,7 +103,7 @@ fn dialog_inner_size(user_request: &UserRequest, has_key_name: bool) -> egui::Ve
 pub struct Command {
     /// The request that the user needs to confirm
     #[arg(long)]
-    request: String,
+    request: UserRequest,
 
     /// The name of the litterbox sending the request
     #[arg(long)]
@@ -120,13 +116,10 @@ pub struct Command {
 
 impl Command {
     pub fn run(self) -> Result<()> {
-        let user_request = self
-            .request
-            .parse()
-            .expect("User request input should be valid.");
+        let user_request = self.request;
         let mut native_options = eframe::NativeOptions::default();
         native_options.viewport.inner_size =
-            Some(dialog_inner_size(&user_request, self.key_name.is_some()));
+            Some(dialog_inner_size(user_request, self.key_name.is_some()));
         let mut user_response = UserResponse::Declined;
 
         let run_result = eframe::run_native(
@@ -163,7 +156,7 @@ mod tests {
         user_request: UserRequest,
         key_name: Option<&str>,
     ) -> (egui::Vec2, egui::Rect) {
-        let size = dialog_inner_size(&user_request, key_name.is_some());
+        let size = dialog_inner_size(user_request, key_name.is_some());
         let ctx = egui::Context::default();
         egui_extras::install_image_loaders(&ctx);
 
@@ -219,5 +212,28 @@ mod tests {
                 size.y
             );
         }
+    }
+
+    #[test]
+    fn clap_parses_user_request_directly() {
+        use clap::FromArgMatches;
+
+        let cmd = <Command as clap::Args>::augment_args(clap::Command::new("confirm"));
+        let matches = cmd
+            .try_get_matches_from([
+                "confirm",
+                "--request",
+                "Sign",
+                "--lbx-name",
+                "dev",
+                "--key-name",
+                "my-key",
+            ])
+            .unwrap();
+        let parsed = Command::from_arg_matches(&matches).unwrap();
+
+        assert_eq!(parsed.request, UserRequest::Sign);
+        assert_eq!(parsed.lbx_name, "dev");
+        assert_eq!(parsed.key_name.as_deref(), Some("my-key"));
     }
 }

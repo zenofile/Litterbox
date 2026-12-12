@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use argon2::Argon2;
 use inquire::{Confirm, MultiSelect, Password};
-use log::debug;
 use russh::keys::{
     Algorithm, EcdsaCurve, PrivateKey, decode_secret_key,
     pkcs8::{decode_pkcs8, encode_pkcs8_encrypted},
@@ -11,14 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
 };
 use tabled::{Table, Tabled};
 
-use crate::{
-    agent::{AgentState, start_ssh_agent},
-    files,
-};
+use crate::{agent::AgentKey, files};
 
 fn generate_private_key() -> PrivateKey {
     PrivateKey::random(
@@ -53,6 +48,14 @@ fn check_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
+fn prompt_masked_password(label: &str, with_confirmation: bool) -> Result<String> {
+    let mut prompt = Password::new(label).with_display_mode(inquire::PasswordDisplayMode::Masked);
+    if !with_confirmation {
+        prompt = prompt.without_confirmation();
+    }
+    Ok(prompt.prompt()?)
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct Key {
     name: String,
@@ -72,10 +75,49 @@ impl Key {
         }
     }
 
+    fn is_attached(&self, lbx_name: &str) -> bool {
+        self.attached_litterboxes
+            .iter()
+            .any(|name| name == lbx_name)
+    }
+
     fn is_no_confirm(&self, lbx_name: &str) -> bool {
         self.no_confirm_litterboxes
             .iter()
             .any(|name| name == lbx_name)
+    }
+
+    fn attach(&mut self, lbx_name: &str, no_confirm: bool) -> Result<AttachOutcome> {
+        if self.is_attached(lbx_name) {
+            if self.is_no_confirm(lbx_name) == no_confirm {
+                bail!(
+                    "Key \"{}\" is already attached to litterbox \"{lbx_name}\"",
+                    self.name
+                );
+            }
+
+            if no_confirm {
+                self.no_confirm_litterboxes.push(lbx_name.to_owned());
+            } else {
+                self.no_confirm_litterboxes.retain(|name| name != lbx_name);
+            }
+
+            return Ok(AttachOutcome::Updated);
+        }
+
+        self.attached_litterboxes.push(lbx_name.to_owned());
+        if no_confirm {
+            self.no_confirm_litterboxes.push(lbx_name.to_owned());
+        }
+
+        Ok(AttachOutcome::Attached)
+    }
+
+    fn detach(&mut self, to_remove: &[String]) {
+        self.attached_litterboxes
+            .retain(|name| !to_remove.contains(name));
+        self.no_confirm_litterboxes
+            .retain(|name| !to_remove.contains(name));
     }
 
     fn encrypt(private_key: &PrivateKey, password: &str) -> Vec<u8> {
@@ -146,9 +188,7 @@ impl Keys {
 
     pub fn init_default() -> Result<Self> {
         eprintln!("Please enter a password to encrypt your keys.");
-        let password = Password::new("Password:")
-            .with_display_mode(inquire::PasswordDisplayMode::Masked)
-            .prompt()?;
+        let password = prompt_masked_password("Password:", true)?;
         let s = Self {
             version: 2,
             password_hash: hash_password(&password),
@@ -202,9 +242,7 @@ impl Keys {
 
     pub fn change_password(&mut self) -> Result<()> {
         let old_password = self.prompt_password()?;
-        let new_password = Password::new("New password:")
-            .with_display_mode(inquire::PasswordDisplayMode::Masked)
-            .prompt()?;
+        let new_password = prompt_masked_password("New password:", true)?;
 
         for key in &mut self.keys {
             key.change_password(&old_password, &new_password);
@@ -219,10 +257,7 @@ impl Keys {
         eprintln!("Please enter the password you chose to encrypt your keys.");
 
         loop {
-            let password = Password::new("Password:")
-                .with_display_mode(inquire::PasswordDisplayMode::Masked)
-                .without_confirmation()
-                .prompt()?;
+            let password = prompt_masked_password("Password:", false)?;
 
             if check_password(&password, &self.password_hash) {
                 return Ok(password);
@@ -236,8 +271,16 @@ impl Keys {
         self.keys.iter().find(|key| key.name == key_name)
     }
 
-    fn key_mut(&mut self, key_name: &str) -> Option<&mut Key> {
-        self.keys.iter_mut().find(|key| key.name == key_name)
+    fn require_key(&self, key_name: &str) -> Result<&Key> {
+        self.key(key_name)
+            .ok_or_else(|| anyhow!("Key \"{key_name}\" does not exist"))
+    }
+
+    fn require_key_mut(&mut self, key_name: &str) -> Result<&mut Key> {
+        self.keys
+            .iter_mut()
+            .find(|key| key.name == key_name)
+            .ok_or_else(|| anyhow!("Key \"{key_name}\" does not exist"))
     }
 
     /// Generate a new key, or offer to regenerate it if a key with this name already exists.
@@ -264,7 +307,7 @@ impl Keys {
 
         let private_key = generate_private_key();
         let password = self.prompt_password()?;
-        let key = self.key_mut(key_name).expect("Key should exist");
+        let key = self.require_key_mut(key_name)?;
         key.encrypted_key = Key::encrypt(&private_key, &password);
         let is_attached = !key.attached_litterboxes.is_empty();
         self.save_to_file()?;
@@ -314,39 +357,8 @@ impl Keys {
         litterbox_name: &str,
         no_confirm: bool,
     ) -> Result<AttachOutcome> {
-        match self.key_mut(key_name) {
-            Some(key) => {
-                if key
-                    .attached_litterboxes
-                    .iter()
-                    .any(|name| name == litterbox_name)
-                {
-                    if key.is_no_confirm(litterbox_name) == no_confirm {
-                        bail!(
-                            "Key \"{key_name}\" is already attached to litterbox \"{litterbox_name}\""
-                        );
-                    }
-
-                    if no_confirm {
-                        key.no_confirm_litterboxes.push(litterbox_name.to_owned());
-                    } else {
-                        key.no_confirm_litterboxes
-                            .retain(|name| name != litterbox_name);
-                    }
-
-                    return Ok(AttachOutcome::Updated);
-                }
-
-                key.attached_litterboxes.push(litterbox_name.to_owned());
-                if no_confirm {
-                    key.no_confirm_litterboxes.push(litterbox_name.to_owned());
-                }
-
-                Ok(AttachOutcome::Attached)
-            }
-
-            None => bail!("Key \"{key_name}\" does not exist"),
-        }
+        self.require_key_mut(key_name)?
+            .attach(litterbox_name, no_confirm)
     }
 
     pub fn attach(&mut self, key_name: &str, litterbox_name: &str, no_confirm: bool) -> Result<()> {
@@ -378,23 +390,12 @@ impl Keys {
     }
 
     fn detach_litterboxes(&mut self, key_name: &str, to_remove: &[String]) -> Result<()> {
-        match self.key_mut(key_name) {
-            Some(key) => {
-                key.attached_litterboxes
-                    .retain(|name| !to_remove.contains(name));
-                key.no_confirm_litterboxes
-                    .retain(|name| !to_remove.contains(name));
-                Ok(())
-            }
-            None => bail!("Key \"{key_name}\" does not exist"),
-        }
+        self.require_key_mut(key_name)?.detach(to_remove);
+        Ok(())
     }
 
     pub fn detach(&mut self, key_name: &str) -> Result<()> {
-        let attached_litterboxes = match self.key(key_name) {
-            Some(key) => key.attached_litterboxes.clone(),
-            None => bail!("Key \"{key_name}\" does not exist"),
-        };
+        let attached_litterboxes = self.require_key(key_name)?.attached_litterboxes.clone();
 
         let to_remove = MultiSelect::new(
             "Select the litterboxes you want to detach:",
@@ -420,7 +421,7 @@ impl Keys {
     fn attached_keys(&self, lbx_name: &str) -> Vec<&Key> {
         self.keys
             .iter()
-            .filter(|key| key.attached_litterboxes.iter().any(|name| name == lbx_name))
+            .filter(|key| key.is_attached(lbx_name))
             .collect()
     }
 
@@ -437,78 +438,34 @@ impl Keys {
         }
     }
 
-    pub async fn start_ssh_server(&self, lbx_name: &str, password: &str) -> Result<()> {
-        let agent_state = Arc::new(AgentState::default());
-        let agent_path = start_ssh_agent(lbx_name, agent_state.clone()).await?;
-        debug!("agent_path: {:#?}", agent_path);
-
-        let stream = tokio::net::UnixStream::connect(&agent_path)
-            .await
-            .context("Failed to connect to SSH agent socket")?;
-        let mut client = russh::keys::agent::client::AgentClient::connect(stream);
-
-        debug!("Registering keys to SSH agent.");
-        let attached = self.attached_keys(lbx_name);
-        let auto_approve_request_keys = attached.iter().any(|key| key.is_no_confirm(lbx_name));
-
-        for key in attached {
-            let decrypted = key.decrypt(password);
-            agent_state
-                .register_key_name(&decrypted, key.name.clone())
-                .await;
-
-            if key.is_no_confirm(lbx_name) {
-                log::info!(
-                    "Registering key into agent without confirmation: {}",
-                    key.name
-                );
-                client
-                    .add_identity(&decrypted, &[])
-                    .await
-                    .context("Failed to register SSH key")?;
-            } else {
-                log::info!("Registering key into agent: {}", key.name);
-                client
-                    .add_identity(&decrypted, &[russh::keys::agent::Constraint::Confirm])
-                    .await
-                    .context("Failed to register SSH key")?;
-            }
-        }
-
-        if auto_approve_request_keys {
-            agent_state.approve_request_keys_for_session().await;
-        }
-
-        // Ensure the agent will now start prompting for authorization
-        agent_state.locked.store(true, Ordering::SeqCst);
-
-        Ok(())
+    pub fn decrypt_attached_keys(&self, lbx_name: &str, password: &str) -> Vec<AgentKey> {
+        self.attached_keys(lbx_name)
+            .into_iter()
+            .map(|key| AgentKey {
+                name: key.name.clone(),
+                private_key: key.decrypt(password),
+                require_confirm: !key.is_no_confirm(lbx_name),
+            })
+            .collect()
     }
 
     pub fn print(&self, key_name: &str, private: bool) -> Result<()> {
-        match self.key(key_name) {
-            Some(key) => {
-                let keys_password = self.prompt_password()?;
-                let decrypted = key.decrypt(&keys_password);
+        let key = self.require_key(key_name)?;
+        let keys_password = self.prompt_password()?;
+        let decrypted = key.decrypt(&keys_password);
 
-                let output = if private {
-                    key_to_openssh(&decrypted)?
-                } else {
-                    decrypted.public_key().to_openssh()?.to_string()
-                };
+        let output = if private {
+            key_to_openssh(&decrypted)?
+        } else {
+            decrypted.public_key().to_openssh()?.to_string()
+        };
 
-                println!("{}", output);
-                Ok(())
-            }
-            None => bail!("Key \"{key_name}\" does not exist"),
-        }
+        println!("{}", output);
+        Ok(())
     }
 
     pub fn export(&self, key_name: &str, path: &Path) -> Result<()> {
-        // TODO: just let self.key return the correct error to begin with
-        let key = self
-            .key(key_name)
-            .ok_or_else(|| anyhow!("Key \"{key_name}\" does not exist"))?;
+        let key = self.require_key(key_name)?;
 
         let keys_password = self.prompt_password()?;
         let decrypted = key.decrypt(&keys_password);
@@ -547,12 +504,7 @@ impl Keys {
                         eprintln!("The provided password is not correct. Please try again.");
                     };
 
-                    password = Some(
-                        Password::new("Password:")
-                            .with_display_mode(inquire::PasswordDisplayMode::Masked)
-                            .without_confirmation()
-                            .prompt()?,
-                    );
+                    password = Some(prompt_masked_password("Password:", false)?);
                 }
 
                 Err(cause) => bail!(cause),
@@ -671,5 +623,40 @@ mod tests {
         let key = keys.key("dev").unwrap();
         assert_eq!(key.attached_litterboxes, vec!["box1"]);
         assert!(key.no_confirm_litterboxes.is_empty());
+    }
+
+    #[test]
+    fn decrypt_attached_keys_maps_confirmation_policy_per_litterbox() {
+        let password = "secret";
+        let key_a = generate_private_key();
+        let key_b = generate_private_key();
+        let key_c = generate_private_key();
+
+        let mut keys = Keys {
+            version: 2,
+            password_hash: hash_password(password),
+            keys: vec![
+                Key::new("confirm-key", password, &key_a),
+                Key::new("auto-key", password, &key_b),
+                Key::new("other-key", password, &key_c),
+            ],
+        };
+
+        keys.attach_in_memory("confirm-key", "box1", false).unwrap();
+        keys.attach_in_memory("auto-key", "box1", true).unwrap();
+        keys.attach_in_memory("other-key", "box2", false).unwrap();
+
+        let decrypted = keys.decrypt_attached_keys("box1", password);
+        assert_eq!(decrypted.len(), 2);
+        assert_eq!(decrypted[0].name, "confirm-key");
+        assert!(decrypted[0].require_confirm);
+        assert_eq!(decrypted[0].private_key, key_a);
+
+        assert_eq!(decrypted[1].name, "auto-key");
+        assert!(!decrypted[1].require_confirm);
+        assert_eq!(decrypted[1].private_key, key_b);
+
+        let err = keys.require_key("missing").unwrap_err();
+        assert_eq!(err.to_string(), "Key \"missing\" does not exist");
     }
 }

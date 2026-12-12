@@ -1,5 +1,6 @@
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use log::trace;
+use std::ffi::OsStr;
 use std::process::{Command, Output};
 
 pub fn trace_arguments(cmd: &Command) {
@@ -26,4 +27,25 @@ pub fn extract_stdout(output: &Output) -> Result<&str> {
 
 pub fn podman_name(lbx_name: &str) -> String {
     format!("lbx-{lbx_name}")
+}
+
+pub fn announce_sudo(reason: &str) {
+    eprintln!("Root permissions are required to {reason}. Please enter your password if prompted.");
+}
+
+pub fn run_sudo<I, S>(args: I, description: &str) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = Command::new("sudo");
+    cmd.args(args);
+    trace_arguments(&cmd);
+
+    let status = cmd
+        .status()
+        .with_context(|| format!("Failed to run `{description}`"))?;
+    ensure!(status.success(), "`{description}` failed");
+
+    Ok(())
 }
