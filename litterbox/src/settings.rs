@@ -7,8 +7,9 @@ use std::{fmt::Display, path::Path};
 
 use crate::files::{pipewire_socket_path, read_file, settings_path, write_file};
 
-#[derive(Debug, Copy, Clone, Selectable, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Copy, Clone, Default, Selectable, Serialize, Deserialize, PartialEq)]
 pub enum NetworkMode {
+    #[default]
     Pasta,
     PastaHostToContainer,
     PastaContainerToHost,
@@ -63,30 +64,22 @@ pub struct LitterboxSettings {
     pub expose_pipewire: bool,
 
     // Settings added later which need defaults:
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub keep_groups: bool,
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub enable_kvm: bool,
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub expose_kfd: bool,
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub unconfine_seccomp: bool,
-    #[serde(default = "default_false")]
+    #[serde(default)]
     pub unconfine_landlock: bool,
     #[serde(default)]
     pub shm_size_gb: Option<u32>,
-    #[serde(default = "default_pasta")]
+    #[serde(default)]
     pub network_mode: NetworkMode,
     #[serde(default)]
     pub custom_podman_args: Option<String>,
-}
-
-fn default_false() -> bool {
-    false
-}
-
-fn default_pasta() -> NetworkMode {
-    NetworkMode::Pasta
 }
 
 impl LitterboxSettings {
@@ -155,75 +148,70 @@ impl LitterboxSettings {
             .with_starting_cursor(existing.map(|s| s.network_mode as usize).unwrap_or(0))
             .prompt()?;
 
-        let support_ping = Confirm::new("Do you want to support `ping` inside this Litterbox?")
-            .with_default(existing.map(|s| s.support_ping).unwrap_or(false))
-            .with_help_message("This will enable `CAP_NET_RAW`.")
-            .prompt()?;
+        let support_ping = prompt_confirm(
+            "Do you want to support `ping` inside this Litterbox?",
+            existing.is_some_and(|s| s.support_ping),
+            Some("This will enable `CAP_NET_RAW`."),
+        )?;
 
-        let support_tuntap =
-            Confirm::new("Do you want to support TUN/TAP creation inside this Litterbox?")
-                .with_default(existing.map(|s| s.support_tuntap).unwrap_or(false))
-                .with_help_message("This will enable `CAP_NET_ADMIN` and expose `/dev/net/tun`.")
-                .prompt()?;
+        let support_tuntap = prompt_confirm(
+            "Do you want to support TUN/TAP creation inside this Litterbox?",
+            existing.is_some_and(|s| s.support_tuntap),
+            Some("This will enable `CAP_NET_ADMIN` and expose `/dev/net/tun`."),
+        )?;
 
-        let packet_forwarding =
-            Confirm::new("Do you want to enable packet forwarding inside this Litterbox?")
-                .with_default(existing.map(|s| s.packet_forwarding).unwrap_or(false))
-                .prompt()?;
+        let packet_forwarding = prompt_confirm(
+            "Do you want to enable packet forwarding inside this Litterbox?",
+            existing.is_some_and(|s| s.packet_forwarding),
+            None,
+        )?;
 
-        let keep_groups =
-            Confirm::new("Do you want to keep your user groups inside this Litterbox?")
-                .with_default(existing.map(|s| s.keep_groups).unwrap_or(false))
-                .with_help_message("This will preserve your host user's group memberships.")
-                .prompt()?;
+        let keep_groups = prompt_confirm(
+            "Do you want to keep your user groups inside this Litterbox?",
+            existing.is_some_and(|s| s.keep_groups),
+            Some("This will preserve your host user's group memberships."),
+        )?;
 
-        let unconfine_seccomp = Confirm::new("Do you want to disable seccomp confinement?")
-            .with_default(existing.map(|s| s.unconfine_seccomp).unwrap_or(false))
-            .with_help_message(
-                "This enables 'dangerous' syscalls required by things like the Mojo debugger.",
-            )
-            .prompt()?;
+        let unconfine_seccomp = prompt_confirm(
+            "Do you want to disable seccomp confinement?",
+            existing.is_some_and(|s| s.unconfine_seccomp),
+            Some("This enables 'dangerous' syscalls required by things like the Mojo debugger."),
+        )?;
 
-        let unconfine_landlock = Confirm::new("Do you want to disable Landlock confinement?")
-            .with_default(existing.map(|s| s.unconfine_landlock).unwrap_or(false))
-            .with_help_message(
+        let unconfine_landlock = prompt_confirm(
+            "Do you want to disable Landlock confinement?",
+            existing.is_some_and(|s| s.unconfine_landlock),
+            Some(
                 "A Landlock domain denies every mount operation, so this is required to use \
                  `mount`, `fusermount3`, bind mounts, etc. inside the Litterbox. It also \
                  exposes Litterbox's internal files in '/'.",
-            )
-            .prompt()?;
+            ),
+        )?;
 
-        let enable_kvm = if Path::new("/dev/kvm").exists() {
-            Confirm::new("Do you want to enable KVM support in this Litterbox?")
-                .with_default(existing.map(|s| s.enable_kvm).unwrap_or(false))
-                .with_help_message("This will expose '/dev/kvm' to the Litterbox.")
-                .prompt()?
-        } else {
-            debug!("/dev/kvm not found on host system, user not prompted to expose it.");
-            false
-        };
+        let enable_kvm = prompt_confirm_if_path_exists(
+            Path::new("/dev/kvm"),
+            "/dev/kvm",
+            "Do you want to enable KVM support in this Litterbox?",
+            existing.is_some_and(|s| s.enable_kvm),
+            "This will expose '/dev/kvm' to the Litterbox.",
+        )?;
 
-        let expose_kfd = if Path::new("/dev/kfd").exists() {
-            Confirm::new("Do you want to expose /dev/kfd inside this Litterbox?")
-                .with_default(existing.map(|s| s.expose_kfd).unwrap_or(false))
-                .with_help_message("This will expose the AMD Kernel Fusion Driver for GPU compute.")
-                .prompt()?
-        } else {
-            debug!("/dev/kfd not found on host system, user not prompted to expose it.");
-            false
-        };
+        let expose_kfd = prompt_confirm_if_path_exists(
+            Path::new("/dev/kfd"),
+            "/dev/kfd",
+            "Do you want to expose /dev/kfd inside this Litterbox?",
+            existing.is_some_and(|s| s.expose_kfd),
+            "This will expose the AMD Kernel Fusion Driver for GPU compute.",
+        )?;
 
-        let expose_pipewire = if pipewire_socket_path()?.exists() {
-            Confirm::new("Do you want to expose PipeWire inside this Litterbox?")
-                .with_default(existing.map(|s| s.expose_pipewire).unwrap_or(false))
-                .with_help_message(
-                    "This will allow audio applications to work inside the Litterbox.",
-                )
-                .prompt()?
-        } else {
-            debug!("PipeWire socket not found on host system, user not prompted to expose it.");
-            false
-        };
+        let pipewire_path = pipewire_socket_path()?;
+        let expose_pipewire = prompt_confirm_if_path_exists(
+            &pipewire_path,
+            "PipeWire socket",
+            "Do you want to expose PipeWire inside this Litterbox?",
+            existing.is_some_and(|s| s.expose_pipewire),
+            "This will allow audio applications to work inside the Litterbox.",
+        )?;
 
         let shm_size_default = existing.and_then(|s| s.shm_size_gb);
         let shm_size_input = Text::new("Shared memory size in GB (leave empty for default):")
@@ -271,5 +259,51 @@ impl LitterboxSettings {
             shm_size_gb,
             custom_podman_args,
         })
+    }
+}
+
+fn prompt_confirm(message: &str, default: bool, help: Option<&str>) -> Result<bool> {
+    let mut prompt = Confirm::new(message).with_default(default);
+    if let Some(help) = help {
+        prompt = prompt.with_help_message(help);
+    }
+    Ok(prompt.prompt()?)
+}
+
+fn prompt_confirm_if_path_exists(
+    path: &Path,
+    label: &str,
+    message: &str,
+    default: bool,
+    help: &str,
+) -> Result<bool> {
+    if path.exists() {
+        prompt_confirm(message, default, Some(help))
+    } else {
+        debug!("{label} not found on host system, user not prompted to expose it.");
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_ron_uses_expected_defaults() {
+        let legacy = "(version: 1, support_ping: true, support_tuntap: false, packet_forwarding: false, expose_pipewire: true)";
+        let settings: LitterboxSettings = ron::from_str(legacy).unwrap();
+
+        assert_eq!(settings.version, 1);
+        assert!(settings.support_ping);
+        assert!(settings.expose_pipewire);
+        assert!(!settings.keep_groups);
+        assert!(!settings.enable_kvm);
+        assert!(!settings.expose_kfd);
+        assert!(!settings.unconfine_seccomp);
+        assert!(!settings.unconfine_landlock);
+        assert_eq!(settings.shm_size_gb, None);
+        assert_eq!(settings.network_mode, NetworkMode::Pasta);
+        assert_eq!(settings.custom_podman_args, None);
     }
 }

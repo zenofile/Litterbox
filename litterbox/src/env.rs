@@ -59,10 +59,10 @@ impl EnvPreset {
 /// Determine the host timezone, preferring $TZ if set and non-empty,
 /// otherwise querying system timezone detection via `iana-time-zone`.
 pub fn resolve_host_timezone() -> Option<String> {
-    if let Ok(tz) = std::env::var("TZ") {
-        if !tz.is_empty() {
-            return Some(tz);
-        }
+    if let Ok(tz) = std::env::var("TZ")
+        && !tz.is_empty()
+    {
+        return Some(tz);
     }
     match iana_time_zone::get_timezone() {
         Ok(tz) if !tz.is_empty() => Some(tz),
@@ -133,7 +133,55 @@ pub fn lbx_init_binary_path() -> PathBuf {
 }
 
 #[cfg(test)]
+pub(crate) mod test_env {
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Sets process environment variables for the duration of a test while
+    /// holding a global lock so concurrent tests cannot race on `std::env`.
+    pub(crate) struct EnvGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl EnvGuard {
+        pub(crate) fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(key, value) in vars {
+                saved.push((key, std::env::var_os(key)));
+                // SAFETY: Protected by ENV_LOCK across all tests touching env variables.
+                unsafe {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+            Self { saved, _lock: lock }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.saved.drain(..).rev() {
+                // SAFETY: Protected by ENV_LOCK across all tests touching env variables.
+                unsafe {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_env::EnvGuard;
     use super::*;
 
     #[test]
@@ -143,10 +191,7 @@ mod tests {
 
     #[test]
     fn test_resolve_env_arg_from_host() {
-        // SAFETY: No other threads are reading or writing to env variables.
-        unsafe {
-            std::env::set_var("TEST_LITTERBOX_VAR", "123");
-        }
+        let _guard = EnvGuard::set(&[("TEST_LITTERBOX_VAR", Some("123"))]);
         assert_eq!(
             resolve_env_arg("TEST_LITTERBOX_VAR"),
             Some("TEST_LITTERBOX_VAR=123".to_string())
@@ -155,16 +200,16 @@ mod tests {
 
     #[test]
     fn test_resolve_env_arg_unset_returns_none() {
+        let _guard = EnvGuard::set(&[("DEFINITELY_UNSET_VAR_XYZ_123", None)]);
         assert_eq!(resolve_env_arg("DEFINITELY_UNSET_VAR_XYZ_123"), None);
     }
 
     #[test]
     fn test_term_preset() {
-        // SAFETY: No other threads are reading or writing to env variables.
-        unsafe {
-            std::env::set_var("TERM", "xterm-ghostty");
-            std::env::set_var("COLORTERM", "truecolor");
-        }
+        let _guard = EnvGuard::set(&[
+            ("TERM", Some("xterm-ghostty")),
+            ("COLORTERM", Some("truecolor")),
+        ]);
         let vars = EnvPreset::Term.resolve_env_vars();
         assert!(vars.contains(&"TERM=xterm-ghostty".to_string()));
         assert!(vars.contains(&"COLORTERM=truecolor".to_string()));
@@ -172,11 +217,7 @@ mod tests {
 
     #[test]
     fn test_locale_preset() {
-        // SAFETY: No other threads are reading or writing to env variables.
-        unsafe {
-            std::env::set_var("LANG", "en_US.UTF-8");
-            std::env::set_var("LC_COLLATE", "C");
-        }
+        let _guard = EnvGuard::set(&[("LANG", Some("en_US.UTF-8")), ("LC_COLLATE", Some("C"))]);
         let vars = EnvPreset::Locale.resolve_env_vars();
         assert!(vars.contains(&"LANG=en_US.UTF-8".to_string()));
         assert!(vars.contains(&"LC_COLLATE=C".to_string()));
@@ -184,20 +225,14 @@ mod tests {
 
     #[test]
     fn test_time_preset_from_env() {
-        // SAFETY: No other threads are reading or writing to env variables.
-        unsafe {
-            std::env::set_var("TZ", "Antarctica/Troll");
-        }
+        let _guard = EnvGuard::set(&[("TZ", Some("Antarctica/Troll"))]);
         let vars = EnvPreset::Time.resolve_env_vars();
         assert_eq!(vars, vec!["TZ=Antarctica/Troll".to_string()]);
     }
 
     #[test]
     fn test_time_preset_from_system() {
-        // SAFETY: No other threads are reading or writing to env variables.
-        unsafe {
-            std::env::remove_var("TZ");
-        }
+        let _guard = EnvGuard::set(&[("TZ", None)]);
         if let Some(expected_tz) = resolve_host_timezone() {
             let vars = EnvPreset::Time.resolve_env_vars();
             assert_eq!(vars, vec![format!("TZ={expected_tz}")]);

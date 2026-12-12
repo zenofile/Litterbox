@@ -32,7 +32,7 @@ pub struct Command {}
 impl Command {
     pub fn run(self) -> Result<()> {
         let containers = get_containers()?;
-        let table_rows: Vec<ContainerTableRow> = containers.0.iter().map(|c| c.into()).collect();
+        let table_rows: Vec<ContainerTableRow> = containers.iter().map(|c| c.into()).collect();
         let table = Table::new(table_rows);
 
         println!("{table}");

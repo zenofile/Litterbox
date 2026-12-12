@@ -1,58 +1,17 @@
 use crate::{
-    daemon, env, files, mounts,
-    podman::{
-        Container, commit_container, create_container, get_container, get_image,
-        is_container_running, start_daemon, validate_container_prerequisites, wait_for_podman,
-        wait_for_podman_async,
-    },
+    daemon, env,
+    files::SessionLockFile,
+    mounts,
+    podman::{self, Container, ExecOptions},
     settings::LitterboxSettings,
-    utils::{podman_name, trace_arguments},
+    utils::podman_name,
 };
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use clap::Args;
 use log::{debug, info, warn};
-use nix::unistd::{Pid, getgid, getuid};
+use nix::unistd::Pid;
 use shared::entrypoint::CommonEntrypointOptions;
-use std::{
-    fmt::Display,
-    path::PathBuf,
-    process::Stdio,
-    str::{FromStr, ParseBoolError},
-};
-
-#[derive(Clone, Debug, Copy)]
-pub struct Tty(pub bool);
-
-impl Display for Tty {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl FromStr for Tty {
-    type Err = ParseBoolError;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Ok(Self(s.parse()?))
-    }
-}
-
-#[derive(Clone, Debug, Copy)]
-pub struct Interactive(pub bool);
-
-impl Display for Interactive {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl FromStr for Interactive {
-    type Err = ParseBoolError;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Ok(Self(s.parse()?))
-    }
-}
+use std::path::PathBuf;
 
 /// Enter an existing Litterbox
 #[derive(Args, Debug)]
@@ -62,12 +21,12 @@ pub struct Command {
 
     /// Make STDIN available to the contained process. Defaults to "true" if
     /// COMMAND is not supplied
-    #[arg(long, short, default_value_t = Interactive(false))]
-    interactive: Interactive,
+    #[arg(long, short, default_value_t = false, action = clap::ArgAction::Set)]
+    interactive: bool,
 
     /// Allocate a pseudo-TTY. Defaults to "true" if COMMAND is not supplied
-    #[arg(long, short, default_value_t = Tty(false))]
-    tty: Tty,
+    #[arg(long, short, default_value_t = false, action = clap::ArgAction::Set)]
+    tty: bool,
 
     /// Working directory inside the container
     #[arg(long, short)]
@@ -106,132 +65,61 @@ pub struct Command {
     opts: CommonEntrypointOptions,
 }
 
+/// Removes the current session PID from the session lockfile on drop so early
+/// errors still clean up cleanly.
+struct SessionGuard<'a> {
+    lock: &'a SessionLockFile,
+    pid: Pid,
+}
+
+impl<'a> SessionGuard<'a> {
+    fn register(lock: &'a SessionLockFile, pid: Pid) -> Result<Self> {
+        lock.add_pid(pid)?;
+        Ok(Self { lock, pid })
+    }
+
+    fn finish(self) -> Result<()> {
+        let lock = self.lock;
+        let pid = self.pid;
+        std::mem::forget(self);
+        lock.remove_pid(pid)
+    }
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(cause) = self.lock.remove_pid(self.pid) {
+            warn!("Failed to remove session PID from lockfile: {cause:#}");
+        }
+    }
+}
+
 impl Command {
     pub fn run(self) -> Result<()> {
-        use std::process::Command;
-
-        let mut container = match get_container(&self.name)? {
-            Some(container) => container,
-            None => {
-                // A previous re-creation may have failed after removing the old
-                // container. Recreate it from the image and saved settings so
-                // that entering still works.
-                let image_name = get_image(&self.name)?
-                    .and_then(|image| image.names.into_iter().next())
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "No container found for '{}'. Run `litterbox build {}` first.",
-                            self.name,
-                            self.name
-                        )
-                    })?;
-                let settings = LitterboxSettings::load(&self.name)?.ok_or_else(|| {
-                    anyhow!(
-                        "No container found for '{}' and no settings file to recreate it from. \
-                         Run `litterbox build {}` first.",
-                        self.name,
-                        self.name
-                    )
-                })?;
-
-                info!(
-                    "No container found for '{}'; recreating it from the existing image...",
-                    self.name
-                );
-                create_container(&self.name, &podman_name(&self.name), &image_name, &settings)?;
-
-                get_container(&self.name)?
-                    .ok_or_else(|| anyhow!("Failed to recreate container for '{}'", self.name))?
-            }
-        };
-
+        let container = ensure_container(&self.name)?;
         let requested_mounts = mounts::resolve(&self.mount)?;
-        let shared_host_dir = mounts::shared_dir(&self.name)?;
+        let container = reconcile_container(&self.name, container, &requested_mounts)?;
 
-        let propagation_ready =
-            !requested_mounts.is_empty() && mounts::propagation_ready(&shared_host_dir)?;
-
-        let shared_ready = container.labels.shared.as_deref() == Some(mounts::SHARED_MOUNT_LABEL);
-        let needs_shared_setup =
-            !requested_mounts.is_empty() && (!shared_ready || !propagation_ready);
-
-        if needs_shared_setup {
-            ensure!(
-                !is_container_running(&self.name)?,
-                "This Litterbox does not currently have working dynamic mount support. Exit all \
-                 of its sessions and run `litterbox enter {} --mount` again to recreate it.",
-                self.name
-            );
-
-            mounts::ensure_propagation(&shared_host_dir)?;
-        }
-
-        // Container configuration (network mode, capabilities, etc.) is baked
-        // into the podman container at creation time. Reload the settings on
-        // every enter so that edits to the RON file take effect without having
-        // to run `litterbox build` again.
-        let settings = LitterboxSettings::load(&self.name)?;
-        let mut recreated = false;
-
-        if let Some(settings) = settings.as_ref()
-            && container.labels.settings.as_deref() != Some(settings.fingerprint().as_str())
-        {
-            if is_container_running(&self.name)? {
-                warn!(
-                    "The settings for '{}' changed, but the container is running. The new \
-                     settings will be applied the next time the container is stopped.",
-                    self.name
-                );
-            } else {
-                info!(
-                    "Settings for '{}' changed; recreating container...",
-                    self.name
-                );
-
-                container = recreate_container(&self.name, &container, settings)?;
-                recreated = true;
-
-                info!("Container recreated with the new settings.");
-            }
-        }
-
-        if needs_shared_setup && !recreated {
-            let settings = settings.as_ref().ok_or_else(|| {
-                anyhow!(
-                    "Cannot recreate '{0}' to enable dynamic mounts because its settings file is \
-                     missing. Run `litterbox build {0}` first.",
-                    self.name
-                )
-            })?;
-
-            info!("Recreating '{}' to enable dynamic mounts...", self.name);
-
-            container = recreate_container(&self.name, &container, settings)?;
-
-            info!("Container recreated with dynamic mount support.");
-        }
-
-        let shared_configured = container.labels.shared.is_some();
-        let supports_dynamic_mounts =
-            container.labels.shared.as_deref() == Some(mounts::SHARED_MOUNT_LABEL);
+        let shared_configured = container.labels.is_shared_configured();
+        let supports_dynamic_mounts = container.labels.is_shared_ready();
         ensure!(
             requested_mounts.is_empty() || supports_dynamic_mounts,
             "Internal error: dynamic mount support was not enabled for '{}'",
             self.name
         );
 
-        let container_id = container.id.clone();
-        let session_lock = files::session_lock_path(&self.name)?;
+        let container_id = container.id;
+        let session_lock = SessionLockFile::for_litterbox(&self.name)?;
         let my_pid = Pid::this();
 
         // Serialise session registration and mount changes. This prevents two
         // concurrent `enter` calls from removing each other's mounts while the
         // container is stopped.
         let mount_lock = mounts::lock(&self.name)?;
-        files::cleanup_dead_pids_from_session_lockfile(&session_lock)?;
+        session_lock.cleanup_dead_pids()?;
 
-        let other_sessions = !files::read_pids_from_session_lockfile(&session_lock)?.is_empty();
-        let container_running = is_container_running(&self.name)?;
+        let other_sessions = session_lock.has_active_sessions()?;
+        let container_running = podman::is_container_running(&self.name)?;
 
         // A stopped container gets a clean mount set. While the container is
         // running, mounts are shared by all of its sessions and are kept.
@@ -239,26 +127,19 @@ impl Command {
             mounts::cleanup_stale(&self.name)?;
         }
 
-        files::append_pid_to_session_lockfile(&session_lock, my_pid)?;
+        let session_guard = SessionGuard::register(&session_lock, my_pid)?;
 
         if !daemon::is_running(&self.name)? {
-            if is_container_running(&self.name)? {
+            if container_running {
                 warn!("Daemon was not running but container was. Restarting daemon...");
             }
 
-            start_daemon(&self.name)?;
+            daemon::start(&self.name)?;
         }
 
-        if !is_container_running(&self.name)? {
+        if !container_running {
             info!("Container is not running yet; starting now...");
-
-            let mut cmd = Command::new("podman");
-            cmd.stdout(Stdio::null());
-            cmd.args(["start", &container_id]);
-            trace_arguments(&cmd);
-
-            let start_child = cmd.spawn().context("Failed to run podman command")?;
-            wait_for_podman(start_child)?;
+            podman::start_container(&container_id)?;
         } else {
             debug!("Container {container_id:?} is already running; just attaching...")
         }
@@ -288,19 +169,12 @@ impl Command {
         );
 
         let env_vars = resolve_enter_env_vars(&self.env_preset, &self.env, self.opts.root);
-
-        let mut additional_flags = Vec::new();
-        for flags_str in &self.additional_flags {
-            let split_flags = shlex::split(flags_str).ok_or_else(|| {
-                anyhow!("Failed to parse --additional-flags: unmatched quote in '{flags_str}'")
-            })?;
-            additional_flags.extend(split_flags);
-        }
+        let additional_flags = parse_additional_flags(&self.additional_flags)?;
 
         tokio::runtime::Runtime::new()
             .expect("Tokio runtime should start")
-            .block_on(container_exec_entrypoint(
-                container_id,
+            .block_on(podman::exec_entrypoint(
+                &container_id,
                 ExecOptions {
                     interactive: self.interactive,
                     tty: self.tty,
@@ -312,37 +186,108 @@ impl Command {
                 },
             ))?;
 
-        files::remove_pid_from_session_lockfile(&session_lock, my_pid)?;
+        session_guard.finish()?;
 
         Ok(())
     }
 }
 
-fn recreate_container(
+/// Find the container for `lbx_name`, recreating it from its existing image and
+/// saved settings if a previous re-creation left it missing.
+fn ensure_container(lbx_name: &str) -> Result<Container> {
+    if let Some(container) = podman::get_container(lbx_name)? {
+        return Ok(container);
+    }
+
+    let image = podman::get_image(lbx_name)?.ok_or_else(|| {
+        anyhow!("No container found for '{lbx_name}'. Run `litterbox build {lbx_name}` first.")
+    })?;
+    let image_name = image.primary_name()?.to_owned();
+    let settings = LitterboxSettings::load(lbx_name)?.ok_or_else(|| {
+        anyhow!(
+            "No container found for '{lbx_name}' and no settings file to recreate it from. \
+             Run `litterbox build {lbx_name}` first."
+        )
+    })?;
+
+    info!("No container found for '{lbx_name}'; recreating it from the existing image...");
+    podman::create_container(lbx_name, &podman_name(lbx_name), &image_name, &settings)?;
+
+    podman::get_container(lbx_name)?
+        .ok_or_else(|| anyhow!("Failed to recreate container for '{lbx_name}'"))
+}
+
+/// Ensure host mount propagation and recreate a stopped container if its saved
+/// settings or dynamic mount support need to be updated.
+fn reconcile_container(
     lbx_name: &str,
-    container: &Container,
-    settings: &LitterboxSettings,
+    mut container: Container,
+    requested_mounts: &[mounts::ResolvedMount],
 ) -> Result<Container> {
-    let container_name = container
-        .names
-        .first()
-        .cloned()
-        .ok_or_else(|| anyhow!("Container for '{lbx_name}' has no name"))?;
-    let image_name = get_image(lbx_name)?
-        .and_then(|image| image.names.into_iter().next())
-        .ok_or_else(|| anyhow!("No image found for '{lbx_name}'"))?;
+    let shared_host_dir = mounts::shared_dir(lbx_name)?;
+    let propagation_ready =
+        !requested_mounts.is_empty() && mounts::propagation_ready(&shared_host_dir)?;
+    let needs_shared_setup =
+        !requested_mounts.is_empty() && (!container.labels.is_shared_ready() || !propagation_ready);
 
-    // Check before committing so that a missing build artifact does not retag
-    // the image for nothing.
-    validate_container_prerequisites()?;
+    if needs_shared_setup {
+        ensure!(
+            !container.is_running(),
+            "This Litterbox does not currently have working dynamic mount support. Exit all \
+             of its sessions and run `litterbox enter {lbx_name} --mount` again to recreate it."
+        );
 
-    // Preserve changes made inside the container (outside the bind-mounted
-    // home directory) before the container is replaced.
-    commit_container(&container.id, &image_name)?;
+        mounts::ensure_propagation(&shared_host_dir)?;
+    }
 
-    create_container(lbx_name, &container_name, &image_name, settings)?;
+    // Container configuration (network mode, capabilities, etc.) is baked into
+    // the podman container at creation time. Reload the settings on every enter
+    // so that edits to the RON file take effect without having to run
+    // `litterbox build` again.
+    let settings = LitterboxSettings::load(lbx_name)?;
+    let mut recreated = false;
 
-    get_container(lbx_name)?.ok_or_else(|| anyhow!("No container found for '{lbx_name}'"))
+    if let Some(settings) = settings.as_ref()
+        && !container.labels.matches_settings(settings)
+    {
+        if container.is_running() {
+            warn!(
+                "The settings for '{lbx_name}' changed, but the container is running. The new \
+                 settings will be applied the next time the container is stopped."
+            );
+        } else {
+            info!("Settings for '{lbx_name}' changed; recreating container...");
+            container = podman::recreate_container(lbx_name, &container, settings)?;
+            recreated = true;
+            info!("Container recreated with the new settings.");
+        }
+    }
+
+    if needs_shared_setup && !recreated {
+        let settings = settings.as_ref().ok_or_else(|| {
+            anyhow!(
+                "Cannot recreate '{lbx_name}' to enable dynamic mounts because its settings file \
+                 is missing. Run `litterbox build {lbx_name}` first."
+            )
+        })?;
+
+        info!("Recreating '{lbx_name}' to enable dynamic mounts...");
+        container = podman::recreate_container(lbx_name, &container, settings)?;
+        info!("Container recreated with dynamic mount support.");
+    }
+
+    Ok(container)
+}
+
+fn parse_additional_flags(raw_flags: &[String]) -> Result<Vec<String>> {
+    let mut parsed = Vec::new();
+    for flags_str in raw_flags {
+        let split_flags = shlex::split(flags_str).ok_or_else(|| {
+            anyhow!("Failed to parse --additional-flags: unmatched quote in '{flags_str}'")
+        })?;
+        parsed.extend(split_flags);
+    }
+    Ok(parsed)
 }
 
 fn resolve_workdir(
@@ -377,94 +322,6 @@ fn resolve_enter_env_vars(
     env_vars
 }
 
-struct ExecOptions {
-    interactive: Interactive,
-    tty: Tty,
-    workdir: Option<PathBuf>,
-    allow_paths: Vec<PathBuf>,
-    env_vars: Vec<String>,
-    additional_flags: Vec<String>,
-    opts: CommonEntrypointOptions,
-}
-
-async fn container_exec_entrypoint(container_id: String, options: ExecOptions) -> Result<()> {
-    use tokio::process::Command;
-
-    let mut exec_child = Command::new("podman");
-
-    exec_child.arg("exec");
-
-    // Assume -t if we are launching the login shell
-    if options.tty.0 || options.opts.command.is_none() {
-        exec_child.arg("--tty");
-    }
-
-    // Assume -i if we are launching the login shell
-    if options.interactive.0 || options.opts.command.is_none() {
-        exec_child.arg("--interactive");
-    }
-
-    if let Some(workdir) = options.workdir {
-        exec_child.arg("--workdir");
-        exec_child.arg(workdir.into_os_string());
-    }
-
-    // We always start as root but drop permissions later if needed
-    exec_child.arg("--user");
-    exec_child.arg("root");
-
-    for env_var in options.env_vars {
-        exec_child.args(["--env", &env_var]);
-    }
-
-    for flag in options.additional_flags {
-        exec_child.arg(flag);
-    }
-
-    exec_child.args([
-        &container_id,
-        "/lbx-init",
-        "entrypoint",
-        "--uid",
-        &getuid().to_string(),
-        "--gid",
-        &getgid().to_string(),
-        "--wait",
-        &options.opts.wait.to_string(),
-    ]);
-
-    // Mounted project directories live outside the container's home mount, so
-    // Landlock needs an explicit rule for each one.
-    for path in options.allow_paths {
-        exec_child.arg("--allow").arg(path);
-    }
-
-    // The entrypoint is responsible for dropping root if needed
-    if options.opts.root {
-        exec_child.arg("--root");
-    }
-
-    if let Some(command) = options.opts.command {
-        exec_child.arg("--");
-        exec_child.arg(command);
-        exec_child.args(options.opts.args);
-    }
-
-    let mut exec_child = exec_child.spawn().context("Failed to run podman command")?;
-    debug!("Entering Litterbox...");
-
-    tokio::select! {
-        _ = wait_for_podman_async(&mut exec_child) => {}
-        _ = tokio::signal::ctrl_c() => {
-            let _ = exec_child.kill().await;
-        }
-    }
-
-    debug!("Exited Litterbox");
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,6 +335,21 @@ mod tests {
             .expect("arguments should parse");
 
         Command::from_arg_matches(&matches).expect("arguments should convert")
+    }
+
+    #[test]
+    fn tty_and_interactive_accept_boolean_values() {
+        let default_cmd = parse(&["enter", "dev"]);
+        assert!(!default_cmd.interactive);
+        assert!(!default_cmd.tty);
+
+        let explicit = parse(&["enter", "dev", "-i", "true", "--tty", "true"]);
+        assert!(explicit.interactive);
+        assert!(explicit.tty);
+
+        let explicit_false = parse(&["enter", "dev", "--interactive=false", "-t", "false"]);
+        assert!(!explicit_false.interactive);
+        assert!(!explicit_false.tty);
     }
 
     #[test]
@@ -585,6 +457,26 @@ mod tests {
             command.additional_flags,
             vec!["--privileged --cap-add=NET_ADMIN", "-e EXTRA=1"]
         );
+    }
+
+    #[test]
+    fn parse_additional_flags_splits_and_rejects_unmatched_quotes() {
+        let flags = parse_additional_flags(&[
+            "--privileged --cap-add=NET_ADMIN".to_string(),
+            "-e 'EXTRA=hello world'".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            flags,
+            vec![
+                "--privileged",
+                "--cap-add=NET_ADMIN",
+                "-e",
+                "EXTRA=hello world"
+            ]
+        );
+
+        assert!(parse_additional_flags(&["--env 'unclosed".to_string()]).is_err());
     }
 
     #[test]

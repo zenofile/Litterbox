@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
+use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::env;
@@ -103,77 +105,110 @@ pub fn daemon_log_file(lbx_name: &str) -> Result<File> {
     File::create(&path).context("Could not create daemon log file")
 }
 
-pub fn append_pid_to_session_lockfile(path: &Path, pid: Pid) -> Result<()> {
-    let mut pids = read_pids_from_session_lockfile(path)?;
+pub fn is_pid_alive(pid: Pid) -> bool {
+    kill(pid, None).is_ok()
+}
 
-    if !pids.contains(&pid) {
-        pids.push(pid);
-
-        write_pids_to_session_lockfile(path, &pids)?;
+/// Remove `path` if it exists. Returns `Ok(true)` if the file was removed, or
+/// `Ok(false)` if it did not exist.
+pub fn remove_file_if_exists(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(cause) if cause.kind() == ErrorKind::NotFound => Ok(false),
+        Err(cause) => Err(cause.into()),
     }
-
-    Ok(())
 }
 
-pub fn remove_pid_from_session_lockfile(path: &Path, pid: Pid) -> Result<()> {
-    let mut pids = read_pids_from_session_lockfile(path)?;
-
-    pids.retain(|&p| p != pid);
-    write_pids_to_session_lockfile(path, &pids)?;
-
-    Ok(())
+/// Tracks active terminal session PIDs for a single Litterbox.
+pub struct SessionLockFile {
+    path: PathBuf,
 }
 
-pub fn write_pids_to_session_lockfile(path: &Path, pids: &[Pid]) -> Result<()> {
-    let content = pids
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    write_file(path, &content)
-}
-
-pub fn read_pids_from_session_lockfile(path: &Path) -> Result<Vec<Pid>> {
-    if !path.exists() {
-        return Ok(Vec::new());
-    }
-
-    let content = read_file(path)?;
-
-    content
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            line.trim()
-                .parse()
-                .map(Pid::from_raw)
-                .map_err(anyhow::Error::from)
+impl SessionLockFile {
+    pub fn for_litterbox(lbx_name: &str) -> Result<Self> {
+        Ok(Self {
+            path: session_lock_path(lbx_name)?,
         })
-        .collect()
-}
-
-pub fn cleanup_dead_pids_from_session_lockfile(path: &Path) -> Result<()> {
-    use nix::sys::signal::kill;
-
-    if !path.exists() {
-        return Ok(());
     }
 
-    let pids = read_pids_from_session_lockfile(path)?;
-    let alive_pids = pids
-        .iter()
-        .copied()
-        .filter(|&pid| kill(pid, None).is_ok())
-        .collect::<Vec<_>>();
-
-    if pids == alive_pids {
-        return Ok(());
+    #[cfg(test)]
+    pub fn from_path(path: PathBuf) -> Self {
+        Self { path }
     }
 
-    write_pids_to_session_lockfile(path, &alive_pids)?;
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 
-    Ok(())
+    pub fn read_pids(&self) -> Result<Vec<Pid>> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+
+        let content = read_file(&self.path)?;
+
+        content
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                line.trim()
+                    .parse()
+                    .map(Pid::from_raw)
+                    .map_err(anyhow::Error::from)
+            })
+            .collect()
+    }
+
+    pub fn has_active_sessions(&self) -> Result<bool> {
+        Ok(!self.read_pids()?.is_empty())
+    }
+
+    pub fn add_pid(&self, pid: Pid) -> Result<()> {
+        let mut pids = self.read_pids()?;
+
+        if !pids.contains(&pid) {
+            pids.push(pid);
+            self.write_pids(&pids)?;
+        }
+
+        Ok(())
+    }
+
+    pub fn remove_pid(&self, pid: Pid) -> Result<()> {
+        let mut pids = self.read_pids()?;
+
+        pids.retain(|&p| p != pid);
+        self.write_pids(&pids)
+    }
+
+    pub fn cleanup_dead_pids(&self) -> Result<()> {
+        if !self.path.exists() {
+            return Ok(());
+        }
+
+        let pids = self.read_pids()?;
+        let alive_pids: Vec<_> = pids
+            .iter()
+            .copied()
+            .filter(|&pid| is_pid_alive(pid))
+            .collect();
+
+        if pids == alive_pids {
+            return Ok(());
+        }
+
+        self.write_pids(&alive_pids)
+    }
+
+    fn write_pids(&self, pids: &[Pid]) -> Result<()> {
+        let content = pids
+            .iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        write_file(&self.path, &content)
+    }
 }
 
 pub fn pipewire_socket_path() -> Result<PathBuf> {
@@ -225,12 +260,10 @@ impl SshSockFile {
 
 impl Drop for SshSockFile {
     fn drop(&mut self) {
-        if let Ok(true) = fs::exists(self.path.clone()) {
-            if let Err(e) = fs::remove_file(self.path.clone()) {
-                log::error!("Failed to remove {:#?}, error: {:#?}", self.path, e);
-            }
-        } else {
-            log::error!("No SSH socket file to clean up: {:#?}", self.path());
+        match remove_file_if_exists(&self.path) {
+            Ok(true) => {}
+            Ok(false) => log::error!("No SSH socket file to clean up: {:#?}", self.path()),
+            Err(e) => log::error!("Failed to remove {:#?}, error: {:#?}", self.path, e),
         }
     }
 }
@@ -238,49 +271,10 @@ impl Drop for SshSockFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsString;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    struct EnvGuard {
-        saved: Vec<(&'static str, Option<OsString>)>,
-    }
-
-    impl EnvGuard {
-        fn set(vars: &[(&'static str, Option<&str>)]) -> Self {
-            let mut saved = Vec::with_capacity(vars.len());
-            for &(key, value) in vars {
-                saved.push((key, std::env::var_os(key)));
-                // SAFETY: Protected by ENV_LOCK across all tests touching these variables.
-                unsafe {
-                    match value {
-                        Some(v) => std::env::set_var(key, v),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-            Self { saved }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for (key, value) in self.saved.drain(..).rev() {
-                // SAFETY: Protected by ENV_LOCK across all tests touching these variables.
-                unsafe {
-                    match value {
-                        Some(v) => std::env::set_var(key, v),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-    }
+    use crate::env::test_env::EnvGuard;
 
     #[test]
     fn paths_respect_explicit_xdg_env_vars() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = EnvGuard::set(&[
             ("HOME", Some("/tmp/fake-home")),
             ("XDG_CONFIG_HOME", Some("/tmp/xdg-config")),
@@ -333,7 +327,6 @@ mod tests {
 
     #[test]
     fn paths_fall_back_to_xdg_defaults_when_unset() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = EnvGuard::set(&[
             ("HOME", Some("/tmp/fake-home")),
             ("XDG_CONFIG_HOME", None),
@@ -366,7 +359,6 @@ mod tests {
 
     #[test]
     fn paths_ignore_empty_or_relative_xdg_env_vars() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = EnvGuard::set(&[
             ("HOME", Some("/tmp/fake-home")),
             ("XDG_CONFIG_HOME", Some("")),
@@ -391,10 +383,41 @@ mod tests {
 
     #[test]
     fn runtime_paths_reject_empty_or_relative_xdg_runtime_dir() {
-        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = EnvGuard::set(&[("XDG_RUNTIME_DIR", Some("relative/runtime"))]);
 
         let err = ssh_sock_path("dev").unwrap_err();
         assert!(err.to_string().contains("XDG_RUNTIME_DIR"));
+    }
+
+    #[test]
+    fn session_lockfile_adds_deduplicates_removes_and_cleans_pids() {
+        let path = std::env::temp_dir().join(format!(
+            "litterbox-session-lock-test-{}.lock",
+            std::process::id()
+        ));
+        let _ = remove_file_if_exists(&path);
+
+        let lock = SessionLockFile::from_path(path.clone());
+        assert!(!lock.has_active_sessions().unwrap());
+
+        let me = Pid::this();
+        lock.add_pid(me).unwrap();
+        lock.add_pid(me).unwrap();
+        assert_eq!(lock.read_pids().unwrap(), vec![me]);
+        assert!(lock.has_active_sessions().unwrap());
+
+        // Add an unused PID and verify cleanup removes it while keeping current process
+        let dead_pid = Pid::from_raw(i32::MAX - 1);
+        lock.add_pid(dead_pid).unwrap();
+        assert_eq!(lock.read_pids().unwrap(), vec![me, dead_pid]);
+
+        lock.cleanup_dead_pids().unwrap();
+        assert_eq!(lock.read_pids().unwrap(), vec![me]);
+
+        lock.remove_pid(me).unwrap();
+        assert!(!lock.has_active_sessions().unwrap());
+
+        assert!(remove_file_if_exists(&path).unwrap());
+        assert!(!remove_file_if_exists(&path).unwrap());
     }
 }

@@ -1,31 +1,30 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use log::{debug, info};
 use nix::sys::stat::{SFlag, major, minor, stat};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use crate::{files::lbx_home_path, utils::trace_arguments};
+use crate::{
+    files::lbx_home_path,
+    utils::{announce_sudo, run_sudo},
+};
 
 fn mknod(major_num: u64, minor_num: u64, dev_type: &str, path: &Path) -> Result<()> {
-    eprintln!(
-        "Root permissions are required to create a device node. Please enter your password if prompted."
-    );
+    announce_sudo("create a device node");
 
-    let mut cmd = Command::new("sudo");
-    cmd.args([
-        "mknod",
-        &path.to_string_lossy(), // TODO: maybe do something else instead?
-        dev_type,
-        &major_num.to_string(),
-        &minor_num.to_string(),
-    ]);
-    trace_arguments(&cmd);
-    let mut child = cmd.spawn().context("Failed to run mknod command")?;
-    let res = child.wait().context("Failed to run mknod command")?;
-
-    ensure!(res.success(), "mknod command failed");
-    Ok(())
+    let major = major_num.to_string();
+    let minor = minor_num.to_string();
+    run_sudo(
+        [
+            OsStr::new("mknod"),
+            path.as_os_str(),
+            OsStr::new(dev_type),
+            OsStr::new(&major),
+            OsStr::new(&minor),
+        ],
+        &format!("sudo mknod {path:?}"),
+    )
 }
 
 pub fn attach_device(lbx_name: &str, device_path: &str) -> Result<PathBuf> {

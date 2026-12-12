@@ -14,14 +14,16 @@ use nix::fcntl::{Flock, FlockArg};
 use shared::mountinfo;
 use std::{
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::Command,
 };
 
-use crate::{files, utils::trace_arguments};
+use crate::{
+    files,
+    utils::{announce_sudo, run_sudo},
+};
 
 /// Directory inside the container where dynamically mounted projects appear.
 pub const CONTAINER_SHARED_DIR: &str = "/home/user/shared";
@@ -138,10 +140,7 @@ pub fn ensure_propagation(shared_dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    eprintln!(
-        "Root permissions are required to enable dynamic mounts for this Litterbox. \
-         Please enter your password if prompted."
-    );
+    announce_sudo("enable dynamic mounts for this Litterbox");
 
     if !mountinfo::is_mount_point(shared_dir)? {
         mount_bind(shared_dir, shared_dir)?;
@@ -164,16 +163,7 @@ pub fn ensure_propagation(shared_dir: &Path) -> Result<()> {
 /// called when the container is stopped and no other sessions are active.
 pub fn cleanup_stale(lbx_name: &str) -> Result<()> {
     let shared = shared_dir(lbx_name)?;
-    if descendant_mounts(&shared)?.is_empty() {
-        return Ok(());
-    }
-
-    eprintln!(
-        "Root permissions are required to remove stale project mounts from this Litterbox. \
-         Please enter your password if prompted."
-    );
-
-    unmount_descendants(&shared)
+    unmount_descendants(&shared, "remove stale project mounts from this Litterbox")
 }
 
 /// Mount the requested directories and return the container paths that should
@@ -204,10 +194,7 @@ pub fn apply(lbx_name: &str, requested: &[ResolvedMount]) -> Result<Vec<PathBuf>
         .any(|mount| !visible.contains(&shared.join(&mount.name)));
 
     if needs_mount {
-        eprintln!(
-            "Root permissions are required to change the project mounts for this Litterbox. \
-             Please enter your password if prompted."
-        );
+        announce_sudo("change the project mounts for this Litterbox");
     }
 
     for mount in requested {
@@ -257,20 +244,10 @@ pub fn cleanup_all(lbx_name: &str) -> Result<()> {
     let shared = fs::canonicalize(&path)
         .with_context(|| format!("Failed to resolve mount directory {path:?}"))?;
 
-    if !descendant_mounts(&shared)?.is_empty() {
-        eprintln!(
-            "Root permissions are required to remove the project mounts for this Litterbox. \
-             Please enter your password if prompted."
-        );
-    }
-
-    unmount_descendants(&shared)?;
+    unmount_descendants(&shared, "remove the project mounts for this Litterbox")?;
 
     if mountinfo::is_mount_point(&shared)? {
-        eprintln!(
-            "Root permissions are required to remove the Litterbox mount directory. \
-             Please enter your password if prompted."
-        );
+        announce_sudo("remove the Litterbox mount directory");
         umount(&shared)?;
     }
 
@@ -308,11 +285,13 @@ fn descendant_mounts(shared: &Path) -> Result<Vec<PathBuf>> {
     Ok(result)
 }
 
-fn unmount_descendants(shared: &Path) -> Result<()> {
+fn unmount_descendants(shared: &Path, sudo_reason: &str) -> Result<()> {
     let mounts = descendant_mounts(shared)?;
     if mounts.is_empty() {
         return Ok(());
     }
+
+    announce_sudo(sudo_reason);
 
     for mount_point in mounts {
         info!("Unmounting stale project mount {mount_point:?}");
@@ -370,44 +349,33 @@ fn ensure_same_inode(source: &Path, target: &Path) -> Result<()> {
 }
 
 fn mount_bind(source: &Path, target: &Path) -> Result<()> {
-    let mut cmd = Command::new("sudo");
-    cmd.arg("mount").arg("--bind").arg(source).arg(target);
-    trace_arguments(&cmd);
-
-    let status = cmd.status().context("Failed to run `sudo mount --bind`")?;
-    ensure!(
-        status.success(),
-        "`sudo mount --bind {source:?} {target:?}` failed"
-    );
-
-    Ok(())
+    run_sudo(
+        [
+            OsStr::new("mount"),
+            OsStr::new("--bind"),
+            source.as_os_str(),
+            target.as_os_str(),
+        ],
+        &format!("sudo mount --bind {source:?} {target:?}"),
+    )
 }
 
 fn make_rshared(path: &Path) -> Result<()> {
-    let mut cmd = Command::new("sudo");
-    cmd.arg("mount").arg("--make-rshared").arg(path);
-    trace_arguments(&cmd);
-
-    let status = cmd
-        .status()
-        .context("Failed to run `sudo mount --make-rshared`")?;
-    ensure!(
-        status.success(),
-        "`sudo mount --make-rshared {path:?}` failed"
-    );
-
-    Ok(())
+    run_sudo(
+        [
+            OsStr::new("mount"),
+            OsStr::new("--make-rshared"),
+            path.as_os_str(),
+        ],
+        &format!("sudo mount --make-rshared {path:?}"),
+    )
 }
 
 fn umount(path: &Path) -> Result<()> {
-    let mut cmd = Command::new("sudo");
-    cmd.arg("umount").arg("--").arg(path);
-    trace_arguments(&cmd);
-
-    let status = cmd.status().context("Failed to run `sudo umount`")?;
-    ensure!(status.success(), "`sudo umount {path:?}` failed");
-
-    Ok(())
+    run_sudo(
+        [OsStr::new("umount"), OsStr::new("--"), path.as_os_str()],
+        &format!("sudo umount {path:?}"),
+    )
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use futures::Future;
 use russh::keys::*;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -25,6 +25,19 @@ pub enum UserRequest {
     Sign,
     Lock,
     Unlock,
+}
+
+impl UserRequest {
+    pub fn supports_extended_approvals(self) -> bool {
+        matches!(self, UserRequest::RequestKeys | UserRequest::Sign)
+    }
+}
+
+/// Decrypted SSH key ready to be registered with the Litterbox SSH agent.
+pub struct AgentKey {
+    pub name: String,
+    pub private_key: PrivateKey,
+    pub require_confirm: bool,
 }
 
 impl From<agent::server::MessageType> for UserRequest {
@@ -80,9 +93,9 @@ pub fn key_fingerprint(key: &PrivateKey) -> String {
     key.public_key().fingerprint(HashAlg::Sha256).to_string()
 }
 
-pub struct AgentState {
+struct AgentState {
     /// When the agent is locked, users will need to approve requests
-    pub locked: AtomicBool,
+    locked: AtomicBool,
 
     /// Approval state for listing keys (`RequestKeys`)
     request_keys_approval: Mutex<Option<Approval>>,
@@ -106,22 +119,26 @@ impl Default for AgentState {
 }
 
 impl AgentState {
-    pub async fn approve_request_keys_for_session(&self) {
+    fn lock(&self) {
+        self.locked.store(true, Ordering::SeqCst);
+    }
+
+    async fn approve_request_keys_for_session(&self) {
         *self.request_keys_approval.lock().await = Some(Approval::Session);
     }
 
-    pub async fn register_key_name(&self, key: &PrivateKey, name: String) {
+    async fn register_key_name(&self, key: &PrivateKey, name: String) {
         self.key_names
             .lock()
             .await
             .insert(key_fingerprint(key), name);
     }
 
-    pub async fn key_name(&self, key_id: &str) -> Option<String> {
+    async fn key_name(&self, key_id: &str) -> Option<String> {
         self.key_names.lock().await.get(key_id).cloned()
     }
 
-    pub async fn is_auto_approved(&self, request: UserRequest) -> bool {
+    async fn is_auto_approved(&self, request: UserRequest) -> bool {
         if !self.locked.load(Ordering::SeqCst) {
             log::debug!(
                 "Agent not locked, request automatically approved: {}",
@@ -144,7 +161,7 @@ impl AgentState {
         false
     }
 
-    pub async fn apply_response(&self, request: UserRequest, response: UserResponse) -> bool {
+    async fn apply_response(&self, request: UserRequest, response: UserResponse) -> bool {
         if request == UserRequest::RequestKeys
             && let Some(approval) = Approval::from_response(response)
         {
@@ -154,7 +171,7 @@ impl AgentState {
         response != UserResponse::Declined
     }
 
-    pub async fn is_sign_auto_approved(&self, key_id: &str) -> bool {
+    async fn is_sign_auto_approved(&self, key_id: &str) -> bool {
         if !self.locked.load(Ordering::SeqCst) {
             log::debug!("Agent not locked, sign request automatically approved.");
             return true;
@@ -175,7 +192,7 @@ impl AgentState {
         false
     }
 
-    pub async fn apply_sign_response(&self, key_id: &str, response: UserResponse) -> bool {
+    async fn apply_sign_response(&self, key_id: &str, response: UserResponse) -> bool {
         if let Some(approval) = Approval::from_response(response) {
             self.sign_approvals
                 .lock()
@@ -308,8 +325,54 @@ impl agent::server::Agent for AskAgent {
     }
 }
 
-pub async fn start_ssh_agent(lbx_name: &str, agent_state: Arc<AgentState>) -> Result<PathBuf> {
+async fn register_identities(
+    agent_path: &Path,
+    agent_state: &AgentState,
+    keys: &[AgentKey],
+) -> Result<()> {
+    let stream = tokio::net::UnixStream::connect(agent_path)
+        .await
+        .context("Failed to connect to SSH agent socket")?;
+    let mut client = agent::client::AgentClient::connect(stream);
+
+    log::debug!("Registering keys to SSH agent.");
+    let auto_approve_request_keys = keys.iter().any(|key| !key.require_confirm);
+
+    for key in keys {
+        agent_state
+            .register_key_name(&key.private_key, key.name.clone())
+            .await;
+
+        let constraints: &[agent::Constraint] = if key.require_confirm {
+            log::info!("Registering key into agent: {}", key.name);
+            &[agent::Constraint::Confirm]
+        } else {
+            log::info!(
+                "Registering key into agent without confirmation: {}",
+                key.name
+            );
+            &[]
+        };
+
+        client
+            .add_identity(&key.private_key, constraints)
+            .await
+            .context("Failed to register SSH key")?;
+    }
+
+    if auto_approve_request_keys {
+        agent_state.approve_request_keys_for_session().await;
+    }
+
+    // Ensure the agent will now start prompting for authorization
+    agent_state.lock();
+
+    Ok(())
+}
+
+pub async fn start_ssh_agent(lbx_name: &str, keys: &[AgentKey]) -> Result<PathBuf> {
     let litterbox_path = litterbox_binary_path();
+    let agent_state = Arc::new(AgentState::default());
 
     let ssh_sock = SshSockFile::new(lbx_name, false)?;
     let agent_path = ssh_sock.path().to_owned();
@@ -320,6 +383,7 @@ pub async fn start_ssh_agent(lbx_name: &str, agent_state: Arc<AgentState>) -> Re
         tokio::net::UnixListener::bind(ssh_sock_path).expect("SSH socket should be bindable");
 
     let lbx_name = lbx_name.to_string();
+    let server_state = agent_state.clone();
     tokio::spawn(async move {
         log::debug!("Starting SSH agent server task");
 
@@ -331,11 +395,14 @@ pub async fn start_ssh_agent(lbx_name: &str, agent_state: Arc<AgentState>) -> Re
             AskAgent {
                 lbx_name,
                 confirmer: Confirmer::Dialog { litterbox_path },
-                agent_state,
+                agent_state: server_state,
             },
         )
         .await
     });
+
+    log::debug!("agent_path: {:#?}", agent_path);
+    register_identities(&agent_path, &agent_state, keys).await?;
 
     Ok(agent_path)
 }
@@ -376,7 +443,7 @@ mod tests {
     fn locked_agent_requires_confirmation_initially() {
         block_on(async {
             let state = AgentState::default();
-            state.locked.store(true, Ordering::SeqCst);
+            state.lock();
 
             assert!(!state.is_auto_approved(UserRequest::RequestKeys).await);
             assert!(!state.is_sign_auto_approved("key-a").await);
@@ -387,7 +454,7 @@ mod tests {
     fn single_approve_and_decline_do_not_persist() {
         block_on(async {
             let state = AgentState::default();
-            state.locked.store(true, Ordering::SeqCst);
+            state.lock();
 
             assert!(
                 state
@@ -409,7 +476,7 @@ mod tests {
     fn per_key_sign_approvals_are_isolated() {
         block_on(async {
             let state = AgentState::default();
-            state.locked.store(true, Ordering::SeqCst);
+            state.lock();
 
             assert!(
                 state
@@ -434,7 +501,7 @@ mod tests {
     fn approve_request_keys_for_10s_auto_approves_request_keys_only() {
         block_on(async {
             let state = AgentState::default();
-            state.locked.store(true, Ordering::SeqCst);
+            state.lock();
 
             assert!(
                 state
@@ -456,7 +523,7 @@ mod tests {
     fn approve_request_keys_for_session_does_not_auto_approve_sign() {
         block_on(async {
             let state = AgentState::default();
-            state.locked.store(true, Ordering::SeqCst);
+            state.lock();
 
             assert!(
                 state
@@ -494,12 +561,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push((req, key_name.map(str::to_owned)));
-                match *next_response_clone.lock().unwrap() {
-                    UserResponse::Approved => UserResponse::Approved,
-                    UserResponse::Declined => UserResponse::Declined,
-                    UserResponse::ApprovedForSession => UserResponse::ApprovedForSession,
-                    UserResponse::ApprovedFor10s => UserResponse::ApprovedFor10s,
-                }
+                *next_response_clone.lock().unwrap()
             });
 
             let server_state = agent_state.clone();
@@ -520,30 +582,29 @@ mod tests {
             let confirm_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
                 .expect("Ed25519 key should generate");
 
-            agent_state
-                .register_key_name(&auto_key, "auto-key".to_string())
-                .await;
-            agent_state
-                .register_key_name(&confirm_key, "confirm-key".to_string())
-                .await;
+            register_identities(
+                &sock_path,
+                &agent_state,
+                &[
+                    AgentKey {
+                        name: "auto-key".to_string(),
+                        private_key: auto_key.clone(),
+                        require_confirm: false,
+                    },
+                    AgentKey {
+                        name: "confirm-key".to_string(),
+                        private_key: confirm_key.clone(),
+                        require_confirm: true,
+                    },
+                ],
+            )
+            .await
+            .expect("identities should register");
 
             let stream = tokio::net::UnixStream::connect(&sock_path)
                 .await
                 .expect("client should connect");
             let mut client = russh::keys::agent::client::AgentClient::connect(stream);
-
-            client
-                .add_identity(&auto_key, &[])
-                .await
-                .expect("auto_key should register");
-            client
-                .add_identity(&confirm_key, &[agent::Constraint::Confirm])
-                .await
-                .expect("confirm_key should register");
-
-            // Mirror start_ssh_server when at least one key is --no-confirm
-            agent_state.approve_request_keys_for_session().await;
-            agent_state.locked.store(true, Ordering::SeqCst);
 
             // Listing keys succeeds without prompting
             let identities = client
