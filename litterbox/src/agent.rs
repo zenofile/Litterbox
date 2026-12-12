@@ -43,7 +43,7 @@ impl From<agent::server::MessageType> for UserRequest {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, EnumString, Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, Display)]
 pub enum UserResponse {
     Approved,
     Declined,
@@ -52,9 +52,28 @@ pub enum UserResponse {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignApproval {
+pub enum Approval {
     Until(Instant),
     Session,
+}
+
+impl Approval {
+    fn is_active(self) -> bool {
+        match self {
+            Approval::Session => true,
+            Approval::Until(deadline) => Instant::now() < deadline,
+        }
+    }
+
+    fn from_response(response: UserResponse) -> Option<Self> {
+        match response {
+            UserResponse::ApprovedForSession => Some(Approval::Session),
+            UserResponse::ApprovedFor10s => {
+                Some(Approval::Until(Instant::now() + Duration::from_secs(10)))
+            }
+            UserResponse::Approved | UserResponse::Declined => None,
+        }
+    }
 }
 
 pub fn key_fingerprint(key: &PrivateKey) -> String {
@@ -65,21 +84,21 @@ pub struct AgentState {
     /// When the agent is locked, users will need to approve requests
     pub locked: AtomicBool,
 
-    /// When set, users no longer need to approve requests to list keys
-    pub approved_for_session: AtomicBool,
+    /// Approval state for listing keys (`RequestKeys`)
+    request_keys_approval: Mutex<Option<Approval>>,
 
     /// Map from key SHA-256 fingerprint to human-readable key name
     key_names: Mutex<HashMap<String, String>>,
 
     /// Per-key approval state for signing requests (keyed by SHA-256 fingerprint)
-    sign_approvals: Mutex<HashMap<String, SignApproval>>,
+    sign_approvals: Mutex<HashMap<String, Approval>>,
 }
 
 impl Default for AgentState {
     fn default() -> Self {
         Self {
             locked: AtomicBool::new(false),
-            approved_for_session: AtomicBool::new(false),
+            request_keys_approval: Mutex::new(None),
             key_names: Mutex::new(HashMap::new()),
             sign_approvals: Mutex::new(HashMap::new()),
         }
@@ -87,6 +106,10 @@ impl Default for AgentState {
 }
 
 impl AgentState {
+    pub async fn approve_request_keys_for_session(&self) {
+        *self.request_keys_approval.lock().await = Some(Approval::Session);
+    }
+
     pub async fn register_key_name(&self, key: &PrivateKey, name: String) {
         self.key_names
             .lock()
@@ -107,8 +130,14 @@ impl AgentState {
             return true;
         }
 
-        if request == UserRequest::RequestKeys && self.approved_for_session.load(Ordering::SeqCst) {
-            log::info!("RequestKeys approved for session, not prompting.");
+        if request == UserRequest::RequestKeys
+            && self
+                .request_keys_approval
+                .lock()
+                .await
+                .is_some_and(Approval::is_active)
+        {
+            log::info!("RequestKeys already approved, not prompting.");
             return true;
         }
 
@@ -116,18 +145,13 @@ impl AgentState {
     }
 
     pub async fn apply_response(&self, request: UserRequest, response: UserResponse) -> bool {
-        match response {
-            UserResponse::Approved => true,
-            UserResponse::Declined => false,
-            UserResponse::ApprovedForSession => {
-                if request == UserRequest::RequestKeys {
-                    self.approved_for_session.store(true, Ordering::SeqCst);
-                }
-
-                true
-            }
-            UserResponse::ApprovedFor10s => true,
+        if request == UserRequest::RequestKeys
+            && let Some(approval) = Approval::from_response(response)
+        {
+            *self.request_keys_approval.lock().await = Some(approval);
         }
+
+        response != UserResponse::Declined
     }
 
     pub async fn is_sign_auto_approved(&self, key_id: &str) -> bool {
@@ -136,42 +160,30 @@ impl AgentState {
             return true;
         }
 
-        let approvals = self.sign_approvals.lock().await;
-        match approvals.get(key_id).copied() {
-            Some(SignApproval::Session) => {
-                log::info!("Sign request approved for session, not prompting.");
-                true
-            }
-            Some(SignApproval::Until(deadline)) if Instant::now() < deadline => {
-                log::info!("Sign request approved within 10s window, not prompting.");
-                true
-            }
-            Some(SignApproval::Until(_)) | None => false,
+        if self
+            .sign_approvals
+            .lock()
+            .await
+            .get(key_id)
+            .copied()
+            .is_some_and(Approval::is_active)
+        {
+            log::info!("Sign request already approved, not prompting.");
+            return true;
         }
+
+        false
     }
 
     pub async fn apply_sign_response(&self, key_id: &str, response: UserResponse) -> bool {
-        match response {
-            UserResponse::Approved => true,
-            UserResponse::Declined => false,
-            UserResponse::ApprovedForSession => {
-                self.sign_approvals
-                    .lock()
-                    .await
-                    .insert(key_id.to_owned(), SignApproval::Session);
-
-                true
-            }
-            UserResponse::ApprovedFor10s => {
-                let deadline = Instant::now() + Duration::from_secs(10);
-                self.sign_approvals
-                    .lock()
-                    .await
-                    .insert(key_id.to_owned(), SignApproval::Until(deadline));
-
-                true
-            }
+        if let Some(approval) = Approval::from_response(response) {
+            self.sign_approvals
+                .lock()
+                .await
+                .insert(key_id.to_owned(), approval);
         }
+
+        response != UserResponse::Declined
     }
 }
 
@@ -419,6 +431,28 @@ mod tests {
     }
 
     #[test]
+    fn approve_request_keys_for_10s_auto_approves_request_keys_only() {
+        block_on(async {
+            let state = AgentState::default();
+            state.locked.store(true, Ordering::SeqCst);
+
+            assert!(
+                state
+                    .apply_response(UserRequest::RequestKeys, UserResponse::ApprovedFor10s)
+                    .await
+            );
+            assert!(state.is_auto_approved(UserRequest::RequestKeys).await);
+            assert!(!state.is_auto_approved(UserRequest::AddKeys).await);
+            assert!(!state.is_sign_auto_approved("key-a").await);
+
+            // Expired deadline stops auto-approving
+            *state.request_keys_approval.lock().await =
+                Some(Approval::Until(Instant::now() - Duration::from_secs(1)));
+            assert!(!state.is_auto_approved(UserRequest::RequestKeys).await);
+        });
+    }
+
+    #[test]
     fn approve_request_keys_for_session_does_not_auto_approve_sign() {
         block_on(async {
             let state = AgentState::default();
@@ -508,9 +542,7 @@ mod tests {
                 .expect("confirm_key should register");
 
             // Mirror start_ssh_server when at least one key is --no-confirm
-            agent_state
-                .approved_for_session
-                .store(true, Ordering::SeqCst);
+            agent_state.approve_request_keys_for_session().await;
             agent_state.locked.store(true, Ordering::SeqCst);
 
             // Listing keys succeeds without prompting
