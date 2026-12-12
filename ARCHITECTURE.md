@@ -44,9 +44,10 @@ Litterbox implements a custom SSH agent to control key access.
    - Listens on a Unix socket mounted into the container
    - Decrypts keys only when needed and registers them with the agent
 
-3. **Confirmation System** - Before any key operation (sign, list, add, remove), the agent spawns a GUI confirmation dialog using. Users can:
+3. **Confirmation System** - Before any key operation (sign, list, add, remove), the agent spawns a GUI confirmation dialog. Users can:
    - Approve the single request
-   - Approve for the entire session (subsequent requests of the same type are auto-approved)
+   - Approve for 10 seconds (for signing requests)
+   - Approve for the entire session (subsequent `RequestKeys` or `Sign` requests are auto-approved until the container/daemon stops)
    - Decline the request
 
 A new short-livived process is spawned for each confirmation dialog. This is mainly to work around threading issues with the GUI system.

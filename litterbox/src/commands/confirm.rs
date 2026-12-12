@@ -19,13 +19,17 @@ impl eframe::App for ConfirmationDialog<'_> {
                 ui.label(egui::RichText::new(self.lbx_name).strong());
             });
 
-            ui.add(egui::Image::new(egui::include_image!("../../assets/cat.svg")).max_width(400.0));
+            ui.add(
+                egui::Image::new(egui::include_image!("../../assets/cat.svg"))
+                    .max_width(270.0)
+                    .max_height(240.0),
+            );
             ui.horizontal(|ui| {
                 ui.label("Request:");
                 ui.label(egui::RichText::new(self.user_request.to_string()).strong());
             });
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Approve").clicked() {
                     *self.user_response = UserResponse::Approved;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -36,15 +40,18 @@ impl eframe::App for ConfirmationDialog<'_> {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
 
-                let may_approve_for_session = *self.user_request == UserRequest::RequestKeys;
-                if may_approve_for_session && ui.button("Approve for Session").clicked() {
-                    *self.user_response = UserResponse::ApprovedForSession;
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-
                 let may_approve_for_10s = *self.user_request == UserRequest::Sign;
                 if may_approve_for_10s && ui.button("Approve for 10s").clicked() {
                     *self.user_response = UserResponse::ApprovedFor10s;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+
+                let may_approve_for_session = matches!(
+                    *self.user_request,
+                    UserRequest::RequestKeys | UserRequest::Sign
+                );
+                if may_approve_for_session && ui.button("Approve for Session").clicked() {
+                    *self.user_response = UserResponse::ApprovedForSession;
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -67,7 +74,7 @@ pub struct Command {
 impl Command {
     pub fn run(self) -> Result<()> {
         let mut native_options = eframe::NativeOptions::default();
-        native_options.viewport.inner_size = Some((290.0, 365.0).into());
+        native_options.viewport.inner_size = Some((360.0, 380.0).into());
 
         let user_request = self
             .request
