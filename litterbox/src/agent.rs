@@ -42,12 +42,19 @@ impl From<agent::server::MessageType> for UserRequest {
     }
 }
 
-#[derive(Debug, EnumString, Display)]
+#[derive(Debug, PartialEq, Eq, EnumString, Display)]
 pub enum UserResponse {
     Approved,
     Declined,
     ApprovedForSession,
     ApprovedFor10s,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignApproval {
+    Prompt,
+    Until(Instant),
+    Session,
 }
 
 pub struct AgentState {
@@ -57,8 +64,8 @@ pub struct AgentState {
     /// When set, users no longer need to approve requests to list keys
     pub approved_for_session: AtomicBool,
 
-    /// When set, signing requests are automatically approved until this instant
-    pub sign_approved_until: Mutex<Option<Instant>>,
+    /// Current approval state for signing requests
+    pub sign_approval: Mutex<SignApproval>,
 }
 
 impl Default for AgentState {
@@ -66,7 +73,69 @@ impl Default for AgentState {
         Self {
             locked: AtomicBool::new(false),
             approved_for_session: AtomicBool::new(false),
-            sign_approved_until: Mutex::new(None),
+            sign_approval: Mutex::new(SignApproval::Prompt),
+        }
+    }
+}
+
+impl AgentState {
+    pub async fn is_auto_approved(&self, request: UserRequest) -> bool {
+        if !self.locked.load(Ordering::SeqCst) {
+            log::debug!(
+                "Agent not locked, request automatically approved: {}",
+                request
+            );
+            return true;
+        }
+
+        if request == UserRequest::RequestKeys && self.approved_for_session.load(Ordering::SeqCst) {
+            log::info!("RequestKeys approved for session, not prompting.");
+            return true;
+        }
+
+        if request == UserRequest::Sign {
+            let approval = *self.sign_approval.lock().await;
+            match approval {
+                SignApproval::Session => {
+                    log::info!("Sign request approved for session, not prompting.");
+                    return true;
+                }
+                SignApproval::Until(deadline) if Instant::now() < deadline => {
+                    log::info!("Sign request approved within 10s window, not prompting.");
+                    return true;
+                }
+                SignApproval::Until(_) | SignApproval::Prompt => {}
+            }
+        }
+
+        false
+    }
+
+    pub async fn apply_response(&self, request: UserRequest, response: UserResponse) -> bool {
+        match response {
+            UserResponse::Approved => true,
+            UserResponse::Declined => false,
+            UserResponse::ApprovedForSession => {
+                match request {
+                    UserRequest::RequestKeys => {
+                        self.approved_for_session.store(true, Ordering::SeqCst);
+                    }
+                    UserRequest::Sign => {
+                        *self.sign_approval.lock().await = SignApproval::Session;
+                    }
+                    _ => {}
+                }
+
+                true
+            }
+            UserResponse::ApprovedFor10s => {
+                if request == UserRequest::Sign {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    *self.sign_approval.lock().await = SignApproval::Until(deadline);
+                }
+
+                true
+            }
         }
     }
 }
@@ -89,27 +158,8 @@ impl agent::server::Agent for AskAgent {
     async fn confirm_request(&self, msg: agent::server::MessageType) -> bool {
         let request: UserRequest = msg.into();
 
-        if !self.agent_state.locked.load(Ordering::SeqCst) {
-            log::debug!(
-                "Agent not locked, request automatically approved: {}",
-                request
-            );
+        if self.agent_state.is_auto_approved(request).await {
             return true;
-        }
-
-        if request == UserRequest::RequestKeys
-            && self.agent_state.approved_for_session.load(Ordering::SeqCst)
-        {
-            log::info!("RequestKeys approved for session, not prompting.");
-            return true;
-        }
-
-        if request == UserRequest::Sign {
-            let approved_until = *self.agent_state.sign_approved_until.lock().await;
-            if approved_until.is_some_and(|deadline| Instant::now() < deadline) {
-                log::info!("Sign request approved within 10s window, not prompting.");
-                return true;
-            }
         }
 
         let mut cmd = Command::new(&self.litterbox_path);
@@ -133,23 +183,7 @@ impl agent::server::Agent for AskAgent {
         let response = stdout.trim();
 
         if let Ok(response) = response.parse() {
-            match response {
-                UserResponse::Approved => true,
-                UserResponse::Declined => false,
-                UserResponse::ApprovedForSession => {
-                    self.agent_state
-                        .approved_for_session
-                        .store(true, Ordering::SeqCst);
-
-                    true
-                }
-                UserResponse::ApprovedFor10s => {
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    *self.agent_state.sign_approved_until.lock().await = Some(deadline);
-
-                    true
-                }
-            }
+            self.agent_state.apply_response(request, response).await
         } else {
             log::error!("Unexpected confirmation response '{response}'");
 
@@ -188,4 +222,109 @@ pub async fn start_ssh_agent(lbx_name: &str, agent_state: Arc<AgentState>) -> Re
     });
 
     Ok(agent_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block_on<F: Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("Tokio runtime should build")
+            .block_on(future)
+    }
+
+    #[test]
+    fn unlocked_agent_auto_approves_all_requests() {
+        block_on(async {
+            let state = AgentState::default();
+            assert!(state.is_auto_approved(UserRequest::RequestKeys).await);
+            assert!(state.is_auto_approved(UserRequest::Sign).await);
+            assert!(state.is_auto_approved(UserRequest::AddKeys).await);
+        });
+    }
+
+    #[test]
+    fn locked_agent_requires_confirmation_initially() {
+        block_on(async {
+            let state = AgentState::default();
+            state.locked.store(true, Ordering::SeqCst);
+
+            assert!(!state.is_auto_approved(UserRequest::RequestKeys).await);
+            assert!(!state.is_auto_approved(UserRequest::Sign).await);
+        });
+    }
+
+    #[test]
+    fn single_approve_and_decline_do_not_persist() {
+        block_on(async {
+            let state = AgentState::default();
+            state.locked.store(true, Ordering::SeqCst);
+
+            assert!(
+                state
+                    .apply_response(UserRequest::Sign, UserResponse::Approved)
+                    .await
+            );
+            assert!(!state.is_auto_approved(UserRequest::Sign).await);
+
+            assert!(
+                !state
+                    .apply_response(UserRequest::Sign, UserResponse::Declined)
+                    .await
+            );
+            assert!(!state.is_auto_approved(UserRequest::Sign).await);
+        });
+    }
+
+    #[test]
+    fn approve_sign_for_10s_auto_approves_sign_only() {
+        block_on(async {
+            let state = AgentState::default();
+            state.locked.store(true, Ordering::SeqCst);
+
+            assert!(
+                state
+                    .apply_response(UserRequest::Sign, UserResponse::ApprovedFor10s)
+                    .await
+            );
+            assert!(state.is_auto_approved(UserRequest::Sign).await);
+            assert!(!state.is_auto_approved(UserRequest::RequestKeys).await);
+        });
+    }
+
+    #[test]
+    fn approve_sign_for_session_auto_approves_sign_only() {
+        block_on(async {
+            let state = AgentState::default();
+            state.locked.store(true, Ordering::SeqCst);
+
+            assert!(
+                state
+                    .apply_response(UserRequest::Sign, UserResponse::ApprovedForSession)
+                    .await
+            );
+            assert!(state.is_auto_approved(UserRequest::Sign).await);
+            assert!(!state.is_auto_approved(UserRequest::RequestKeys).await);
+            assert!(!state.is_auto_approved(UserRequest::AddKeys).await);
+        });
+    }
+
+    #[test]
+    fn approve_request_keys_for_session_does_not_auto_approve_sign() {
+        block_on(async {
+            let state = AgentState::default();
+            state.locked.store(true, Ordering::SeqCst);
+
+            assert!(
+                state
+                    .apply_response(UserRequest::RequestKeys, UserResponse::ApprovedForSession)
+                    .await
+            );
+            assert!(state.is_auto_approved(UserRequest::RequestKeys).await);
+            assert!(!state.is_auto_approved(UserRequest::Sign).await);
+        });
+    }
 }
