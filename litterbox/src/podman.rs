@@ -346,8 +346,13 @@ pub fn create_container(
     let uid = getuid();
 
     let rt_dir = PathBuf::from(format!("/run/user/{uid}"));
-    let wayland_display = env::wayland_display()?;
-    let host_rt_dir = env::xdg_runtime_dir()?;
+    let wayland = if settings.expose_wayland {
+        let display = env::wayland_display()?;
+        let socket = files::wayland_socket_path(&display)?;
+        Some((display, socket))
+    } else {
+        None
+    };
 
     let lbx_home_path = files::lbx_home_path(lbx_name)?;
     fs::create_dir_all(&lbx_home_path).context("Failed to create litterbox home directory")?;
@@ -390,8 +395,6 @@ pub fn create_container(
         "--env",
         &format!("XDG_RUNTIME_DIR={}", rt_dir.to_string_lossy()),
     ]);
-    cmd.args(["--env", "XDG_SESSION_TYPE=wayland"]);
-    cmd.args(["--env", &format!("WAYLAND_DISPLAY={wayland_display}")]);
     cmd.args(["--hostname", &format!("lbx-{lbx_name}")]);
     cmd.args(["--label", &format!("{LABEL_NAME}={lbx_name}")]);
     cmd.args([
@@ -433,12 +436,6 @@ pub fn create_container(
         rt_dir.join("ssh-agent.sock"),
         None,
     );
-    push_volume(
-        &mut cmd,
-        host_rt_dir.join(&wayland_display),
-        rt_dir.join(&wayland_display),
-        None,
-    );
     push_volume(&mut cmd, &lbx_home_path, CONTAINER_HOME, None);
 
     // Project directories are bind mounted below this directory on the host
@@ -466,7 +463,15 @@ pub fn create_container(
         }
     }
 
-    append_settings_args(&mut cmd, settings, &rt_dir, pipewire_socket.as_deref());
+    append_settings_args(
+        &mut cmd,
+        settings,
+        &rt_dir,
+        wayland
+            .as_ref()
+            .map(|(display, socket)| (display.as_str(), socket.as_path())),
+        pipewire_socket.as_deref(),
+    );
 
     // It's best to have the image as the final argument
     cmd.arg(image);
@@ -481,8 +486,16 @@ fn append_settings_args(
     cmd: &mut Command,
     settings: &LitterboxSettings,
     rt_dir: &Path,
+    wayland: Option<(&str, &Path)>,
     pipewire_socket: Option<&Path>,
 ) {
+    if let Some((display, socket)) = wayland {
+        debug!("Appending Wayland socket args");
+        cmd.args(["--env", "XDG_SESSION_TYPE=wayland"]);
+        cmd.args(["--env", &format!("WAYLAND_DISPLAY={display}")]);
+        push_volume(cmd, socket, rt_dir.join(display), None);
+    }
+
     if let Some(socket) = pipewire_socket {
         debug!("Appending PipeWire socket args");
         push_volume(cmd, socket, rt_dir.join("pipewire-0"), None);
@@ -723,6 +736,7 @@ mod tests {
             support_tuntap: true,
             packet_forwarding: true,
             expose_pipewire: true,
+            expose_wayland: true,
             keep_groups: true,
             enable_kvm: true,
             expose_kfd: true,
@@ -731,12 +745,14 @@ mod tests {
             shm_size_gb: Some(8),
             network_mode: NetworkMode::Pasta,
             custom_podman_args: Some("--cpus 4".into()),
+            confirm_command: None,
         };
         let mut cmd = Command::new("podman");
         append_settings_args(
             &mut cmd,
             &settings,
             Path::new("/run/user/1000"),
+            Some(("wayland-0", Path::new("/host/wayland-0"))),
             Some(Path::new("/host/pipewire-0")),
         );
 
@@ -744,6 +760,12 @@ mod tests {
         assert_eq!(
             args,
             vec![
+                OsStr::new("--env"),
+                OsStr::new("XDG_SESSION_TYPE=wayland"),
+                OsStr::new("--env"),
+                OsStr::new("WAYLAND_DISPLAY=wayland-0"),
+                OsStr::new("--volume"),
+                OsStr::new("/host/wayland-0:/run/user/1000/wayland-0"),
                 OsStr::new("--volume"),
                 OsStr::new("/host/pipewire-0:/run/user/1000/pipewire-0"),
                 OsStr::new("--device"),
@@ -772,6 +794,32 @@ mod tests {
                 OsStr::new("4"),
             ]
         );
+    }
+
+    #[test]
+    fn append_settings_args_omits_wayland_for_headless_container() {
+        let settings = LitterboxSettings {
+            version: 1,
+            support_ping: false,
+            support_tuntap: false,
+            packet_forwarding: false,
+            expose_pipewire: false,
+            expose_wayland: false,
+            keep_groups: false,
+            enable_kvm: false,
+            expose_kfd: false,
+            unconfine_seccomp: false,
+            unconfine_landlock: false,
+            shm_size_gb: None,
+            network_mode: NetworkMode::Pasta,
+            custom_podman_args: None,
+            confirm_command: None,
+        };
+        let mut cmd = Command::new("podman");
+        append_settings_args(&mut cmd, &settings, Path::new("/run/user/1000"), None, None);
+
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.is_empty());
     }
 
     #[test]

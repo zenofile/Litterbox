@@ -121,6 +121,23 @@ pub fn wayland_display() -> Result<String> {
     get_env("WAYLAND_DISPLAY")
 }
 
+pub fn wayland_display_opt() -> Option<String> {
+    std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+pub fn has_graphical_display() -> bool {
+    wayland_display_opt().is_some() || std::env::var("DISPLAY").ok().is_some_and(|v| !v.is_empty())
+}
+
+pub fn confirm_command_env() -> Option<String> {
+    std::env::var("LITTERBOX_CONFIRM_COMMAND")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 pub fn litterbox_binary_path() -> PathBuf {
     std::env::current_exe().expect("Binary path should be defined.")
 }
@@ -288,5 +305,52 @@ mod tests {
         .unwrap_err();
 
         assert!(err.to_string().contains("HOME"));
+    }
+
+    #[test]
+    fn test_wayland_and_graphical_display_detection() {
+        {
+            let _guard = EnvGuard::set(&[("WAYLAND_DISPLAY", None), ("DISPLAY", None)]);
+            assert_eq!(wayland_display_opt(), None);
+            assert!(!has_graphical_display());
+        }
+        {
+            let _guard = EnvGuard::set(&[("WAYLAND_DISPLAY", Some("")), ("DISPLAY", Some(""))]);
+            assert_eq!(wayland_display_opt(), None);
+            assert!(!has_graphical_display());
+        }
+        {
+            let _guard =
+                EnvGuard::set(&[("WAYLAND_DISPLAY", Some("wayland-0")), ("DISPLAY", None)]);
+            assert_eq!(wayland_display_opt(), Some("wayland-0".to_string()));
+            assert!(has_graphical_display());
+        }
+        {
+            let _guard = EnvGuard::set(&[("WAYLAND_DISPLAY", None), ("DISPLAY", Some(":0"))]);
+            assert_eq!(wayland_display_opt(), None);
+            assert!(has_graphical_display());
+        }
+    }
+
+    #[test]
+    fn test_confirm_command_env() {
+        {
+            let _guard = EnvGuard::set(&[("LITTERBOX_CONFIRM_COMMAND", None)]);
+            assert_eq!(confirm_command_env(), None);
+        }
+        {
+            let _guard = EnvGuard::set(&[("LITTERBOX_CONFIRM_COMMAND", Some("   "))]);
+            assert_eq!(confirm_command_env(), None);
+        }
+        {
+            let _guard = EnvGuard::set(&[(
+                "LITTERBOX_CONFIRM_COMMAND",
+                Some(" /usr/local/bin/lbx-confirm --tmux "),
+            )]);
+            assert_eq!(
+                confirm_command_env(),
+                Some("/usr/local/bin/lbx-confirm --tmux".to_string())
+            );
+        }
     }
 }

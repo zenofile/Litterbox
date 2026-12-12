@@ -5,7 +5,10 @@ use log::debug;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, path::Path};
 
-use crate::files::{pipewire_socket_path, read_file, settings_path, write_file};
+use crate::env;
+use crate::files::{
+    pipewire_socket_path, read_file, settings_path, wayland_socket_path, write_file,
+};
 
 #[derive(Debug, Copy, Clone, Default, Selectable, Serialize, Deserialize, PartialEq)]
 pub enum NetworkMode {
@@ -51,6 +54,10 @@ impl Display for NetworkMode {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Settings for a Litterbox container, persisted to disk as RON.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LitterboxSettings {
@@ -64,6 +71,8 @@ pub struct LitterboxSettings {
     pub expose_pipewire: bool,
 
     // Settings added later which need defaults:
+    #[serde(default = "default_true")]
+    pub expose_wayland: bool,
     #[serde(default)]
     pub keep_groups: bool,
     #[serde(default)]
@@ -80,6 +89,8 @@ pub struct LitterboxSettings {
     pub network_mode: NetworkMode,
     #[serde(default)]
     pub custom_podman_args: Option<String>,
+    #[serde(default)]
+    pub confirm_command: Option<String>,
 }
 
 impl LitterboxSettings {
@@ -121,13 +132,42 @@ impl LitterboxSettings {
         Ok(Some(settings))
     }
 
-    /// Stable fingerprint of the settings, used to detect when an existing
-    /// container was created with a different configuration.
+    /// Resolve the effective external confirmation hook command for a container.
+    /// `LITTERBOX_CONFIRM_COMMAND` takes precedence over the container's `confirm_command`.
+    pub fn effective_confirm_command(settings: Option<&Self>) -> Option<String> {
+        Self::effective_confirm_command_with(settings, env::confirm_command_env())
+    }
+
+    fn effective_confirm_command_with(
+        settings: Option<&Self>,
+        env_override: Option<String>,
+    ) -> Option<String> {
+        env_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                settings
+                    .and_then(|s| s.confirm_command.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    }
+
+    /// Stable fingerprint of the container-creation settings, used to detect
+    /// when an existing container was created with a different configuration.
+    /// Host-daemon-only settings (`confirm_command`) are excluded so changing
+    /// them does not force Podman container recreation.
     pub fn fingerprint(&self) -> String {
         use std::hash::{DefaultHasher, Hash, Hasher};
 
-        let serialized =
-            ron::ser::to_string(self).expect("Litterbox settings should be serialisable");
+        let mut container_settings = self.clone();
+        container_settings.confirm_command = None;
+
+        let serialized = ron::ser::to_string(&container_settings)
+            .expect("Litterbox settings should be serialisable");
         let mut hasher = DefaultHasher::new();
         serialized.hash(&mut hasher);
 
@@ -213,6 +253,23 @@ impl LitterboxSettings {
             "This will allow audio applications to work inside the Litterbox.",
         )?;
 
+        let expose_wayland = match env::wayland_display_opt() {
+            Some(display) => {
+                let wayland_path = wayland_socket_path(&display)?;
+                prompt_confirm_if_path_exists(
+                    &wayland_path,
+                    "Wayland socket",
+                    "Do you want to expose Wayland inside this Litterbox?",
+                    existing.is_none_or(|s| s.expose_wayland),
+                    "This will allow GUI applications to render on the host Wayland compositor.",
+                )?
+            }
+            None => {
+                debug!("WAYLAND_DISPLAY is not set, user not prompted to expose Wayland.");
+                false
+            }
+        };
+
         let shm_size_default = existing.and_then(|s| s.shm_size_gb);
         let shm_size_input = Text::new("Shared memory size in GB (leave empty for default):")
             .with_default(&shm_size_default.map(|v| v.to_string()).unwrap_or_default())
@@ -244,6 +301,26 @@ impl LitterboxSettings {
             Some(custom_podman_args_input.trim().to_string())
         };
 
+        let confirm_command_input = Text::new(
+            "Custom SSH confirmation command (leave empty for built-in GUI / headless fallback):",
+        )
+        .with_default(
+            &existing
+                .and_then(|s| s.confirm_command.clone())
+                .unwrap_or_default(),
+        )
+        .with_help_message(
+            "Host command run on SSH agent confirmation requests (e.g. /home/user/.local/bin/lbx-confirm).",
+        )
+        .prompt()?;
+        let confirm_command: Option<String> = if confirm_command_input.trim().is_empty() {
+            None
+        } else {
+            let trimmed = confirm_command_input.trim().to_string();
+            crate::agent::Confirmer::from_command_str(&trimmed)?;
+            Some(trimmed)
+        };
+
         Ok(Self {
             version: 1,
             network_mode,
@@ -253,11 +330,13 @@ impl LitterboxSettings {
             unconfine_seccomp,
             unconfine_landlock,
             expose_pipewire,
+            expose_wayland,
             keep_groups,
             enable_kvm,
             expose_kfd,
             shm_size_gb,
             custom_podman_args,
+            confirm_command,
         })
     }
 }
@@ -297,6 +376,7 @@ mod tests {
         assert_eq!(settings.version, 1);
         assert!(settings.support_ping);
         assert!(settings.expose_pipewire);
+        assert!(settings.expose_wayland);
         assert!(!settings.keep_groups);
         assert!(!settings.enable_kvm);
         assert!(!settings.expose_kfd);
@@ -305,5 +385,59 @@ mod tests {
         assert_eq!(settings.shm_size_gb, None);
         assert_eq!(settings.network_mode, NetworkMode::Pasta);
         assert_eq!(settings.custom_podman_args, None);
+        assert_eq!(settings.confirm_command, None);
+    }
+
+    #[test]
+    fn headless_settings_ron_deserializes_expose_wayland_false() {
+        let headless = "(version: 1, support_ping: false, support_tuntap: false, packet_forwarding: false, expose_pipewire: false, expose_wayland: false)";
+        let settings: LitterboxSettings = ron::from_str(headless).unwrap();
+
+        assert!(!settings.expose_wayland);
+    }
+
+    #[test]
+    fn confirm_command_applies_env_precedence_and_does_not_change_fingerprint() {
+        let base_ron = "(version: 1, support_ping: false, support_tuntap: false, packet_forwarding: false, expose_pipewire: false)";
+        let base: LitterboxSettings = ron::from_str(base_ron).unwrap();
+        assert_eq!(base.confirm_command, None);
+        assert_eq!(
+            LitterboxSettings::effective_confirm_command_with(None, None),
+            None
+        );
+        assert_eq!(
+            LitterboxSettings::effective_confirm_command_with(Some(&base), None),
+            None
+        );
+        assert_eq!(
+            LitterboxSettings::effective_confirm_command_with(
+                Some(&base),
+                Some("/bin/from-env".into())
+            ),
+            Some("/bin/from-env".into())
+        );
+
+        let configured_ron = r#"(version: 1, support_ping: false, support_tuntap: false, packet_forwarding: false, expose_pipewire: false, confirm_command: Some("/usr/local/bin/lbx-confirm --tmux"))"#;
+        let configured: LitterboxSettings = ron::from_str(configured_ron).unwrap();
+        assert_eq!(
+            LitterboxSettings::effective_confirm_command_with(Some(&configured), None),
+            Some("/usr/local/bin/lbx-confirm --tmux".into())
+        );
+        assert_eq!(
+            LitterboxSettings::effective_confirm_command_with(
+                Some(&configured),
+                Some("   ".into())
+            ),
+            Some("/usr/local/bin/lbx-confirm --tmux".into())
+        );
+        assert_eq!(
+            LitterboxSettings::effective_confirm_command_with(
+                Some(&configured),
+                Some("/bin/override".into())
+            ),
+            Some("/bin/override".into())
+        );
+
+        assert_eq!(base.fingerprint(), configured.fingerprint());
     }
 }

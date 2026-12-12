@@ -18,12 +18,14 @@ test_() { cargo_ok "$1" test; }
 echo "=== Building ==="
 build shared
 build litterbox
+cargo_ok litterbox build --no-default-features
 build lbx-init
 
 echo ""
 echo "=== Testing ==="
 test_ shared
 test_ litterbox
+cargo_ok litterbox test --no-default-features
 test_ lbx-init
 
 echo ""
@@ -36,6 +38,7 @@ echo ""
 echo "=== Linting ==="
 lint shared
 lint litterbox
+cargo_ok litterbox clippy --no-default-features
 lint lbx-init
 
 echo ""

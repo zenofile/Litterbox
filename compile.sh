@@ -4,13 +4,26 @@ set -e
 HOST_ARCH="$(rustc -vV | sed -n 's/^host: //p' | cut -d- -f1)"
 INIT_TARGET="${HOST_ARCH}-unknown-linux-musl"
 
-if [ "${1:-}" = "--release" ]; then
-    CARGO_FLAGS="--release"
-    OUT_DIR="release"
-else
-    CARGO_FLAGS=""
-    OUT_DIR="debug"
-fi
+CARGO_FLAGS=""
+LITTERBOX_FLAGS=""
+OUT_DIR="debug"
+
+for arg in "$@"; do
+    case "$arg" in
+        --release)
+            CARGO_FLAGS="--release"
+            OUT_DIR="release"
+            ;;
+        --headless)
+            LITTERBOX_FLAGS="--no-default-features"
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            echo "Usage: $0 [--release] [--headless]" >&2
+            exit 1
+            ;;
+    esac
+done
 
 check_target() {
     if ! rustup target list --installed | grep -q "^$1$"; then
@@ -21,7 +34,7 @@ check_target() {
 
 echo "=== Building litterbox ==="
 cd litterbox
-cargo build $CARGO_FLAGS
+cargo build $CARGO_FLAGS $LITTERBOX_FLAGS
 cd ..
 
 echo "=== Building lbx-init (target: $INIT_TARGET) ==="
