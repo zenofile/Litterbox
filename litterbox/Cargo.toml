@@ -4,13 +4,17 @@ version = "0.6.7"
 edition = "2024"
 default-run = "litterbox"
 
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui_extras"]
+
 [dependencies]
 shared = { path = "../shared" }
 anyhow = "1.0"
 argon2 = "0.6"
 clap = { version = "4.5", features = ["derive"] }
-eframe = "0.38"
-egui_extras = { version = "0.38", features = ["svg"] }
+eframe = { version = "0.38", optional = true }
+egui_extras = { version = "0.38", features = ["svg"], optional = true }
 iana-time-zone = "0.1"
 inquire = "0.9"
 inquire-derive = "0.9"

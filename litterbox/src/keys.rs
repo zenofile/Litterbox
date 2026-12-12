@@ -423,6 +423,14 @@ impl Keys {
         !self.attached_keys(lbx_name).is_empty()
     }
 
+    pub fn confirmed_key_names(&self, lbx_name: &str) -> Vec<String> {
+        self.attached_keys(lbx_name)
+            .into_iter()
+            .filter(|key| !key.is_no_confirm(lbx_name))
+            .map(|key| key.name.clone())
+            .collect()
+    }
+
     pub fn password_if_needed(&self, lbx_name: &str) -> Result<Option<String>> {
         if self.has_attached_keys(lbx_name) {
             let password = self.prompt_password()?;
@@ -663,6 +671,10 @@ mod tests {
         assert_eq!(decrypted[1].name, "auto-key");
         assert!(!decrypted[1].require_confirm);
         assert_eq!(decrypted[1].private_key, key_b);
+
+        assert_eq!(keys.confirmed_key_names("box1"), vec!["confirm-key"]);
+        assert_eq!(keys.confirmed_key_names("box2"), vec!["other-key"]);
+        assert!(keys.confirmed_key_names("box3").is_empty());
 
         let err = keys.require_key("missing").unwrap_err();
         assert_eq!(err.to_string(), "Key \"missing\" does not exist");

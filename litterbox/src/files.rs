@@ -1,9 +1,13 @@
 use anyhow::{Context, Result};
+use nix::fcntl::OFlag;
 use nix::sys::signal::kill;
-use nix::unistd::Pid;
-use std::fs::{self, File};
-use std::io::ErrorKind;
+use nix::sys::stat::Mode;
+use nix::unistd::{Pid, mkfifo};
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::env;
 
@@ -47,6 +51,10 @@ pub fn settings_path(lbx_name: &str) -> Result<PathBuf> {
 
 pub fn ssh_sock_path(lbx_name: &str) -> Result<PathBuf> {
     runtime_path(&format!("ssh/{lbx_name}.sock"))
+}
+
+pub fn confirm_fifo_dir() -> Result<PathBuf> {
+    runtime_path("confirm")
 }
 
 /// Creates an empty file at `path` if it does not exist yet.
@@ -215,6 +223,10 @@ pub fn pipewire_socket_path() -> Result<PathBuf> {
     Ok(xdg_runtime_dir)
 }
 
+pub fn wayland_socket_path(display: &str) -> Result<PathBuf> {
+    Ok(env::xdg_runtime_dir()?.join(display))
+}
+
 pub fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -268,6 +280,98 @@ impl Drop for SshSockFile {
     }
 }
 
+const MAX_FIFO_RESPONSE_BYTES: usize = 1024;
+static NEXT_FIFO_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Per-request named pipe (FIFO) for external SSH confirmation hooks.
+///
+/// Opened `O_RDWR | O_NONBLOCK` before the hook is spawned so writers never
+/// block on open and empty reads return immediately. Removed on drop.
+pub struct ConfirmFifo {
+    path: PathBuf,
+    file: File,
+}
+
+impl ConfirmFifo {
+    pub fn new() -> Result<Self> {
+        Self::new_in(&confirm_fifo_dir()?)
+    }
+
+    pub(crate) fn new_in(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create FIFO directory {dir:?}"))?;
+
+        let seq = NEXT_FIFO_ID.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("confirm-{}-{seq}.fifo", std::process::id()));
+        let _ = remove_file_if_exists(&path);
+
+        mkfifo(&path, Mode::S_IRUSR | Mode::S_IWUSR)
+            .with_context(|| format!("Failed to create confirmation FIFO {path:?}"))?;
+
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(OFlag::O_NONBLOCK.bits())
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = remove_file_if_exists(&path);
+                return Err(err)
+                    .with_context(|| format!("Failed to open confirmation FIFO {path:?}"));
+            }
+        };
+
+        Ok(Self { path, file })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn read_available(&mut self) -> Result<Option<String>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+
+        while buf.len() < MAX_FIFO_RESPONSE_BYTES {
+            match self.file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = MAX_FIFO_RESPONSE_BYTES - buf.len();
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        if buf.is_empty() {
+            return Ok(None);
+        }
+
+        let text =
+            String::from_utf8(buf).context("Confirmation FIFO output was not valid UTF-8")?;
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_owned()))
+        }
+    }
+}
+
+impl Drop for ConfirmFifo {
+    fn drop(&mut self) {
+        if let Err(err) = remove_file_if_exists(&self.path) {
+            log::error!(
+                "Failed to remove confirmation FIFO {:#?}, error: {err:#?}",
+                self.path
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -292,6 +396,14 @@ mod tests {
             PathBuf::from("/tmp/xdg-config/litterbox/definitions/dev.ron")
         );
         assert_eq!(
+            wayland_socket_path("wayland-0").unwrap(),
+            PathBuf::from("/tmp/xdg-runtime/wayland-0")
+        );
+        assert_eq!(
+            wayland_socket_path("/run/custom/wayland-1").unwrap(),
+            PathBuf::from("/run/custom/wayland-1")
+        );
+        assert_eq!(
             lbx_home_path("dev").unwrap(),
             PathBuf::from("/tmp/xdg-data/litterbox/homes/dev")
         );
@@ -306,6 +418,10 @@ mod tests {
         assert_eq!(
             ssh_sock_path("dev").unwrap(),
             PathBuf::from("/tmp/xdg-runtime/litterbox/ssh/dev.sock")
+        );
+        assert_eq!(
+            confirm_fifo_dir().unwrap(),
+            PathBuf::from("/tmp/xdg-runtime/litterbox/confirm")
         );
         assert_eq!(
             daemon_lock_path("dev").unwrap(),
@@ -419,5 +535,48 @@ mod tests {
 
         assert!(remove_file_if_exists(&path).unwrap());
         assert!(!remove_file_if_exists(&path).unwrap());
+    }
+
+    #[test]
+    fn confirm_fifo_reads_nonblocking_writes_and_cleans_up_on_drop() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-confirm-fifo-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let fifo_path;
+        {
+            let mut fifo = ConfirmFifo::new_in(&dir).unwrap();
+            fifo_path = fifo.path().to_path_buf();
+
+            let mode = fs::metadata(&fifo_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            // Empty FIFO returns Ok(None) without blocking
+            assert_eq!(fifo.read_available().unwrap(), None);
+
+            // Write with newline
+            let mut writer = OpenOptions::new().write(true).open(&fifo_path).unwrap();
+            writeln!(writer, "Approved").unwrap();
+            drop(writer);
+            assert_eq!(fifo.read_available().unwrap(), Some("Approved".to_string()));
+
+            // Write without trailing newline
+            let mut writer = OpenOptions::new().write(true).open(&fifo_path).unwrap();
+            write!(writer, "ApprovedFor10s").unwrap();
+            drop(writer);
+            assert_eq!(
+                fifo.read_available().unwrap(),
+                Some("ApprovedFor10s".to_string())
+            );
+        }
+
+        // Removed on drop
+        assert!(!fifo_path.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

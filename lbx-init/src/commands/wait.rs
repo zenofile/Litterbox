@@ -6,6 +6,7 @@ use nix::sys::{
     wait::{WaitPidFlag, WaitStatus, waitpid},
 };
 use shared::entrypoint::SESSION_LOCK_PATH;
+use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
@@ -108,8 +109,17 @@ fn has_other_children(proc_children: &str, ignored_pid: Option<i32>) -> bool {
         .any(|pid| ignored_pid != Some(pid))
 }
 
+fn should_start_xwayland_satellite(wayland_display: Option<&OsStr>) -> bool {
+    wayland_display.is_some_and(|v| !v.is_empty())
+}
+
 fn start_xwayland_satellite() -> Option<i32> {
     use std::process::Command as ProcessCommand;
+
+    if !should_start_xwayland_satellite(std::env::var_os("WAYLAND_DISPLAY").as_deref()) {
+        debug!("WAYLAND_DISPLAY not set, skipping xwayland-satellite");
+        return None;
+    }
 
     let mut cmd = ProcessCommand::new("xwayland-satellite");
     if let Ok(display) = std::env::var("DISPLAY") {
@@ -143,5 +153,14 @@ mod tests {
         assert!(has_other_children("42 99", Some(42)));
         assert!(has_other_children("42", None));
         assert!(!has_other_children("not-a-pid", Some(42)));
+    }
+
+    #[test]
+    fn xwayland_satellite_requires_wayland_display() {
+        assert!(!should_start_xwayland_satellite(None));
+        assert!(!should_start_xwayland_satellite(Some(OsStr::new(""))));
+        assert!(should_start_xwayland_satellite(Some(OsStr::new(
+            "wayland-0"
+        ))));
     }
 }

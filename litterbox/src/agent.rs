@@ -1,19 +1,22 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use russh::keys::*;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use strum_macros::{Display, EnumString};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 
+#[cfg(feature = "gui")]
 use crate::commands::confirm;
-use crate::files::SshSockFile;
-use crate::{
-    env::litterbox_binary_path,
-    utils::{extract_stdout, trace_arguments},
-};
+use crate::env::has_graphical_display;
+#[cfg(feature = "gui")]
+use crate::env::litterbox_binary_path;
+use crate::files::{ConfirmFifo, SshSockFile};
+use crate::utils::{extract_stdout, trace_arguments};
 
 #[derive(PartialEq, Eq, Hash, Display, Clone, Copy, Debug, EnumString)]
 pub enum UserRequest {
@@ -56,6 +59,7 @@ impl From<agent::server::MessageType> for UserRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, EnumString, Display)]
+#[strum(ascii_case_insensitive)]
 pub enum UserResponse {
     Approved,
     Declined,
@@ -184,15 +188,41 @@ type TestConfirmCallback =
     Arc<dyn Fn(UserRequest, Option<&str>) -> UserResponse + Send + Sync + 'static>;
 
 #[derive(Clone)]
-enum Confirmer {
-    Dialog {
-        litterbox_path: PathBuf,
+pub enum Confirmer {
+    /// Built-in eframe GUI confirmation dialog (`litterbox confirm`).
+    #[cfg(feature = "gui")]
+    Dialog { litterbox_path: PathBuf },
+
+    /// User-supplied external confirmation hook.
+    Command {
+        program: OsString,
+        args: Vec<OsString>,
     },
+
+    /// Headless fallback when no GUI display and no hook are available.
+    Disabled,
+
     #[cfg(test)]
     Callback(TestConfirmCallback),
 }
 
 impl Confirmer {
+    pub fn from_command_str(raw: &str) -> Result<Self> {
+        let tokens = shlex::split(raw).ok_or_else(|| {
+            anyhow!("Invalid confirmation command syntax (unmatched quotes): {raw}")
+        })?;
+        let mut iter = tokens.into_iter();
+        let Some(program) = iter.next() else {
+            bail!("Confirmation command cannot be empty");
+        };
+        let args = iter.map(OsString::from).collect();
+
+        Ok(Confirmer::Command {
+            program: OsString::from(program),
+            args,
+        })
+    }
+
     async fn prompt(
         &self,
         request: UserRequest,
@@ -200,32 +230,150 @@ impl Confirmer {
         key_name: Option<&str>,
     ) -> Option<UserResponse> {
         match self {
+            #[cfg(feature = "gui")]
             Confirmer::Dialog { litterbox_path } => {
                 let mut cmd = Command::new(litterbox_path);
-                cmd.args(confirm::cli_args(request, lbx_name, key_name));
+                cmd.args(confirm::cli_args(request, lbx_name, key_name))
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true);
                 trace_arguments(cmd.as_std());
-                let output = cmd
-                    .output()
-                    .await
-                    .expect("Litterbox should return valid output to itself.");
-
-                let stdout = extract_stdout(&output)
-                    .expect("Litterbox should return valid output to itself.");
-
-                // STDOUT might contain a newline
-                let response = stdout.trim();
-                match response.parse() {
-                    Ok(parsed) => Some(parsed),
-                    Err(_) => {
-                        log::error!("Unexpected confirmation response '{response}'");
-                        None
+                run_confirmation_command(cmd, "built-in confirmation dialog", None).await
+            }
+            Confirmer::Command { program, args } => {
+                let mut fifo = match ConfirmFifo::new() {
+                    Ok(fifo) => fifo,
+                    Err(err) => {
+                        log::error!("Failed to create confirmation response FIFO: {err}");
+                        return None;
                     }
+                };
+                let mut cmd = Command::new(program);
+                cmd.args(args)
+                    .stdin(Stdio::null())
+                    .kill_on_drop(true)
+                    .env("LITTERBOX_NAME", lbx_name)
+                    .env("LITTERBOX_REQUEST", request.to_string())
+                    .env(
+                        "LITTERBOX_EXTENDED_APPROVALS",
+                        if request.supports_extended_approvals() {
+                            "1"
+                        } else {
+                            "0"
+                        },
+                    )
+                    .env("LITTERBOX_RESPONSE_FIFO", fifo.path());
+                if let Some(key_name) = key_name {
+                    cmd.env("LITTERBOX_KEY_NAME", key_name);
+                } else {
+                    cmd.env_remove("LITTERBOX_KEY_NAME");
                 }
+                trace_arguments(cmd.as_std());
+                run_confirmation_command(cmd, "confirmation hook", Some(&mut fifo)).await
+            }
+            Confirmer::Disabled => {
+                log::warn!(
+                    "Declining SSH {request} request for '{lbx_name}': no graphical display or confirmation hook is available."
+                );
+                None
             }
             #[cfg(test)]
             Confirmer::Callback(callback) => Some(callback(request, key_name)),
         }
     }
+}
+
+async fn run_confirmation_command(
+    mut cmd: Command,
+    label: &str,
+    fifo: Option<&mut ConfirmFifo>,
+) -> Option<UserResponse> {
+    let output = match cmd.output().await {
+        Ok(output) => output,
+        Err(err) => {
+            log::error!("Failed to run {label}: {err}");
+            return None;
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        log::error!(
+            "{label} exited with status {}: {}",
+            output.status,
+            stderr.trim()
+        );
+        return None;
+    }
+
+    if let Some(fifo) = fifo {
+        match fifo.read_available() {
+            Ok(Some(response)) => {
+                return parse_confirmation_response(&response, label);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::error!("Failed to read response FIFO from {label}: {err}");
+                return None;
+            }
+        }
+    }
+
+    let stdout = match extract_stdout(&output) {
+        Ok(stdout) => stdout,
+        Err(err) => {
+            log::error!("Failed to read UTF-8 output from {label}: {err}");
+            return None;
+        }
+    };
+
+    parse_confirmation_response(stdout.trim(), label)
+}
+
+fn parse_confirmation_response(response: &str, label: &str) -> Option<UserResponse> {
+    match response.parse() {
+        Ok(parsed) => Some(parsed),
+        Err(_) => {
+            log::error!("Unexpected response from {label}: '{response}'");
+            None
+        }
+    }
+}
+
+/// Resolve the active SSH confirmation strategy.
+///
+/// Precedence:
+/// 1. Explicit external hook command (`LITTERBOX_CONFIRM_COMMAND` or `confirm_command` in `definitions/<name>.ron`)
+/// 2. Built-in `eframe` GUI dialog (when compiled with `gui` and a graphical display is present)
+/// 3. Disabled (fail-closed headless fallback)
+pub fn resolve_confirmer(hook_command: Option<&str>) -> Result<Confirmer> {
+    resolve_confirmer_with(
+        hook_command,
+        has_graphical_display(),
+        #[cfg(feature = "gui")]
+        litterbox_binary_path,
+    )
+}
+
+fn resolve_confirmer_with(
+    hook_command: Option<&str>,
+    graphical_display: bool,
+    #[cfg(feature = "gui")] binary_path: impl FnOnce() -> PathBuf,
+) -> Result<Confirmer> {
+    if let Some(raw) = hook_command.map(str::trim).filter(|s| !s.is_empty()) {
+        return Confirmer::from_command_str(raw);
+    }
+
+    #[cfg(feature = "gui")]
+    if graphical_display {
+        return Ok(Confirmer::Dialog {
+            litterbox_path: binary_path(),
+        });
+    }
+
+    #[cfg(not(feature = "gui"))]
+    let _ = graphical_display;
+
+    Ok(Confirmer::Disabled)
 }
 
 #[derive(Clone)]
@@ -359,8 +507,11 @@ async fn register_identities(
     Ok(())
 }
 
-pub async fn start_ssh_agent(lbx_name: &str, keys: &[AgentKey]) -> Result<PathBuf> {
-    let litterbox_path = litterbox_binary_path();
+pub async fn start_ssh_agent(
+    lbx_name: &str,
+    keys: &[AgentKey],
+    confirmer: Confirmer,
+) -> Result<PathBuf> {
     let agent_state = Arc::new(AgentState::default());
 
     let ssh_sock = SshSockFile::new(lbx_name)?;
@@ -373,7 +524,7 @@ pub async fn start_ssh_agent(lbx_name: &str, keys: &[AgentKey]) -> Result<PathBu
     spawn_agent_server(
         listener,
         lbx_name.to_owned(),
-        Confirmer::Dialog { litterbox_path },
+        confirmer,
         agent_state.clone(),
         Some(ssh_sock),
     );
@@ -615,5 +766,255 @@ mod tests {
 
             server_task.abort();
         });
+    }
+
+    #[test]
+    fn confirmer_from_command_str_parses_and_validates() {
+        let parsed =
+            Confirmer::from_command_str(r#"/usr/local/bin/lbx-confirm --mode "tmux popup""#)
+                .unwrap();
+        match parsed {
+            Confirmer::Command { program, args } => {
+                assert_eq!(program, OsString::from("/usr/local/bin/lbx-confirm"));
+                assert_eq!(
+                    args,
+                    vec![OsString::from("--mode"), OsString::from("tmux popup")]
+                );
+            }
+            _ => panic!("expected Confirmer::Command"),
+        }
+
+        assert!(Confirmer::from_command_str("").is_err());
+        assert!(Confirmer::from_command_str("   ").is_err());
+        assert!(Confirmer::from_command_str(r#"/bin/echo "unterminated"#).is_err());
+    }
+
+    #[test]
+    fn resolve_confirmer_respects_precedence() {
+        let hook = resolve_confirmer_with(
+            Some("/bin/my-hook --flag"),
+            true,
+            #[cfg(feature = "gui")]
+            || PathBuf::from("/bin/litterbox"),
+        )
+        .unwrap();
+        assert!(matches!(hook, Confirmer::Command { .. }));
+
+        let no_display = resolve_confirmer_with(
+            None,
+            false,
+            #[cfg(feature = "gui")]
+            || PathBuf::from("/bin/litterbox"),
+        )
+        .unwrap();
+        assert!(matches!(no_display, Confirmer::Disabled));
+
+        let with_display = resolve_confirmer_with(
+            None,
+            true,
+            #[cfg(feature = "gui")]
+            || PathBuf::from("/bin/litterbox"),
+        )
+        .unwrap();
+        #[cfg(feature = "gui")]
+        assert!(matches!(with_display, Confirmer::Dialog { .. }));
+        #[cfg(not(feature = "gui"))]
+        assert!(matches!(with_display, Confirmer::Disabled));
+    }
+
+    #[test]
+    fn disabled_confirmer_declines() {
+        block_on(async {
+            let response = Confirmer::Disabled
+                .prompt(UserRequest::Sign, "dev", Some("id_ed25519"))
+                .await;
+            assert_eq!(response, None);
+        });
+    }
+
+    #[test]
+    fn command_confirmer_passes_env_and_parses_responses() {
+        use crate::env::test_env::EnvGuard;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-confirm-hook-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime_dir = dir.join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        let _env_guard = EnvGuard::set(&[("XDG_RUNTIME_DIR", Some(runtime_dir.to_str().unwrap()))]);
+
+        let script = dir.join("hook.sh");
+        let env_dump = dir.join("env.txt");
+        let fifo_dump = dir.join("fifo_path.txt");
+
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s|%s|%s|%s' \"$LITTERBOX_NAME\" \"$LITTERBOX_REQUEST\" \"${{LITTERBOX_KEY_NAME-UNSET}}\" \"$LITTERBOX_EXTENDED_APPROVALS\" > '{}'\n\
+                 printf '%s' \"$LITTERBOX_RESPONSE_FIFO\" > '{}'\n\
+                 case \"$1\" in\n\
+                   fail)\n\
+                     echo 'hook error' >&2\n\
+                     exit 1\n\
+                     ;;\n\
+                   fifo)\n\
+                     printf '%s\\n' \"$2\" > \"$LITTERBOX_RESPONSE_FIFO\"\n\
+                     ;;\n\
+                   fifo-no-nl)\n\
+                     printf '%s' \"$2\" > \"$LITTERBOX_RESPONSE_FIFO\"\n\
+                     ;;\n\
+                   fifo-and-stdout)\n\
+                     printf '%s\\n' \"$2\" > \"$LITTERBOX_RESPONSE_FIFO\"\n\
+                     echo 'Declined'\n\
+                     ;;\n\
+                   fifo-fail)\n\
+                     printf 'Approved\\n' > \"$LITTERBOX_RESPONSE_FIFO\"\n\
+                     exit 1\n\
+                     ;;\n\
+                   empty)\n\
+                     ;;\n\
+                   *)\n\
+                     printf '%s\\n' \"$1\"\n\
+                     ;;\n\
+                 esac\n",
+                env_dump.display(),
+                fifo_dump.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        block_on(async {
+            // Sign with key name + case-insensitive response via stdout
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("  approvedFor10s  ")],
+            };
+            let res = confirmer
+                .prompt(UserRequest::Sign, "devbox", Some("work-key"))
+                .await;
+            assert_eq!(res, Some(UserResponse::ApprovedFor10s));
+            assert_eq!(
+                std::fs::read_to_string(&env_dump).unwrap(),
+                "devbox|Sign|work-key|1"
+            );
+            let fifo_path = PathBuf::from(std::fs::read_to_string(&fifo_dump).unwrap());
+            assert!(fifo_path.starts_with(runtime_dir.join("litterbox/confirm")));
+            assert!(!fifo_path.exists(), "FIFO should be cleaned up on drop");
+
+            // Response via LITTERBOX_RESPONSE_FIFO with empty stdout
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("fifo"), OsString::from("approvedForSession")],
+            };
+            assert_eq!(
+                confirmer
+                    .prompt(UserRequest::RequestKeys, "devbox", None)
+                    .await,
+                Some(UserResponse::ApprovedForSession)
+            );
+
+            // Response via FIFO without trailing newline
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("fifo-no-nl"), OsString::from("Approved")],
+            };
+            assert_eq!(
+                confirmer.prompt(UserRequest::Sign, "devbox", None).await,
+                Some(UserResponse::Approved)
+            );
+
+            // FIFO takes precedence over incidental stdout
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![
+                    OsString::from("fifo-and-stdout"),
+                    OsString::from("Approved"),
+                ],
+            };
+            assert_eq!(
+                confirmer.prompt(UserRequest::Sign, "devbox", None).await,
+                Some(UserResponse::Approved)
+            );
+
+            // Non-zero exit fails closed even if Approved was written to FIFO
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("fifo-fail")],
+            };
+            assert_eq!(
+                confirmer.prompt(UserRequest::Sign, "devbox", None).await,
+                None
+            );
+
+            // Cancelled hook (neither FIFO nor stdout written) fails closed without hanging
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("empty")],
+            };
+            assert_eq!(
+                confirmer.prompt(UserRequest::Sign, "devbox", None).await,
+                None
+            );
+
+            // Lock without key name + extended approvals disabled
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("Approved")],
+            };
+            let res = confirmer.prompt(UserRequest::Lock, "devbox", None).await;
+            assert_eq!(res, Some(UserResponse::Approved));
+            assert_eq!(
+                std::fs::read_to_string(&env_dump).unwrap(),
+                "devbox|Lock|UNSET|0"
+            );
+
+            // Declined via stdout
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("Declined")],
+            };
+            assert_eq!(
+                confirmer.prompt(UserRequest::Sign, "devbox", None).await,
+                Some(UserResponse::Declined)
+            );
+
+            // Non-zero exit fails closed
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("fail")],
+            };
+            assert_eq!(
+                confirmer.prompt(UserRequest::Sign, "devbox", None).await,
+                None
+            );
+
+            // Invalid stdout fails closed
+            let confirmer = Confirmer::Command {
+                program: script.as_os_str().to_owned(),
+                args: vec![OsString::from("YesPlease")],
+            };
+            assert_eq!(
+                confirmer.prompt(UserRequest::Sign, "devbox", None).await,
+                None
+            );
+
+            // Missing binary fails closed without panicking
+            let confirmer = Confirmer::Command {
+                program: OsString::from("/nonexistent/litterbox-confirm-binary"),
+                args: Vec::new(),
+            };
+            assert_eq!(
+                confirmer.prompt(UserRequest::Sign, "devbox", None).await,
+                None
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

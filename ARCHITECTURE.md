@@ -7,7 +7,7 @@
 A minimal, statically-linked binary designed to run inside Litterbox containers. It handles two commands:
 
 - **entrypoint**: Initializes the user's home directory and launches the login shell inside the container. Handles privilege dropping and wait behaviour for background processes.
-- **wait**: Blocks until the session lock file is empty (all terminals closed), then waits for child processes to exit. Also starts `xwayland-satellite` as a background daemon if it is installed.
+- **wait**: Blocks until the session lock file is empty (all terminals closed), then waits for child processes to exit. Also starts `xwayland-satellite` as a background daemon if it is installed and `WAYLAND_DISPLAY` is set.
 
 **Key characteristics:**
 
@@ -44,13 +44,18 @@ Litterbox implements a custom SSH agent to control key access.
    - Listens on a Unix socket mounted into the container
    - Decrypts keys only when needed and registers them with the agent
 
-3. **Confirmation System** - Before any key operation (sign, list, add, remove), the agent spawns a GUI confirmation dialog. Keys attached normally are registered with `Constraint::Confirm` so signing is confirmed per key, while keys attached with `--no-confirm` are registered without `Constraint::Confirm` and auto-approved. Users can:
+3. **Confirmation System** - Before any key operation (sign, list, add, remove), the agent resolves a `Confirmer` using the following precedence:
+   1. **External confirmation hook** (`LITTERBOX_CONFIRM_COMMAND` env var, or `confirm_command` in `$XDG_CONFIG_HOME/litterbox/definitions/{LBX_NAME}.ron`): Parsed with `shlex::split` (no shell invocation) and executed with `LITTERBOX_NAME`, `LITTERBOX_REQUEST`, `LITTERBOX_KEY_NAME` (when known), `LITTERBOX_EXTENDED_APPROVALS` (`"1"` or `"0"`), and `LITTERBOX_RESPONSE_FIFO` (a per-request `0600` FIFO in `$XDG_RUNTIME_DIR/litterbox/confirm/`). The hook may write its response (`Approved`, `Declined`, `ApprovedFor10s`, or `ApprovedForSession`, trimmed and case-insensitive) either to `LITTERBOX_RESPONSE_FIFO` (preferred when written) or to `stdout`. Any non-zero exit code, spawn error, or invalid response fails closed (`Declined`).
+   2. **Built-in GUI dialog** (`litterbox confirm`): Used when compiled with the default-on `gui` Cargo feature (`eframe` / `egui_extras`) and `WAYLAND_DISPLAY` or `DISPLAY` is set.
+   3. **Disabled (headless fallback)**: Used when no hook is configured and no graphical display (or `gui` feature) is available. Requests requiring confirmation fail closed (`Declined`), and `litterbox enter` prints a warning if any attached keys require confirmation. Keys attached with `--no-confirm` continue to work without prompting.
+
+   Keys attached normally are registered with `Constraint::Confirm` so signing is confirmed per key, while keys attached with `--no-confirm` are registered without `Constraint::Confirm` and auto-approved. Users can:
    - Approve the single request
    - Approve for 10 seconds (for `RequestKeys` or per-key `Sign` requests)
    - Approve for the entire session (subsequent `RequestKeys` or per-key `Sign` requests are auto-approved until the container/daemon stops)
    - Decline the request
 
-A new short-livived process is spawned for each confirmation dialog. This is mainly to work around threading issues with the GUI system.
+A new short-lived process is spawned for each confirmation prompt. This isolates GUI threading issues and allows arbitrary external confirmation hooks.
 
 ### Container Lifecycle
 
@@ -63,7 +68,7 @@ A new short-livived process is spawned for each confirmation dialog. This is mai
 **Starting:**
 
 - The container entrypoint is `/lbx-init wait`, which blocks until the session lock file is empty; this is detected using inotify for efficient watching
-- If `xwayland-satellite` is present in `$PATH`, it is started as a background daemon; `DISPLAY` is passed as a positional argument if set
+- If `xwayland-satellite` is present in `$PATH` and `WAYLAND_DISPLAY` is set, it is started as a background daemon; `DISPLAY` is passed as a positional argument if set
 
 **Stopping:**
 
@@ -84,7 +89,7 @@ The isolation model restricts what the container can access:
 - `/session.lock` (host's session lock, read-only) → Used for waiting
 - `/tmp/ssh-agent.sock` → SSH agent socket for key access
 - `/tmp/pipewire-0` (optional) → PipeWire socket for audio
-- Wayland socket → Host's Wayland display
+- Wayland socket (optional, controlled by `expose_wayland` in `definitions/{name}.ron`) → Host's Wayland display
 
 **Isolation Boundaries:**
 

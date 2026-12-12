@@ -1,6 +1,7 @@
 use clap::Subcommand;
 
 mod build;
+#[cfg(feature = "gui")]
 pub(crate) mod confirm;
 mod daemon;
 mod define;
@@ -31,6 +32,7 @@ pub enum Command {
     #[command(subcommand)]
     Keys(keys::Command),
 
+    #[cfg(feature = "gui")]
     #[clap(hide = true)]
     Confirm(#[clap(flatten)] confirm::Command),
 
@@ -48,6 +50,7 @@ impl Command {
             Command::Delete(command) => command.run(),
             Command::Keys(command) => command.run(),
             Command::Device(command) => command.run(),
+            #[cfg(feature = "gui")]
             Command::Confirm(command) => command.run(),
             Command::Daemon(command) => command.run(),
         }

@@ -121,6 +121,54 @@ The host-side bind mounts require root privileges, so Litterbox uses `sudo` for 
 
 Mounts are kept for the lifetime of the running container and are shared by all terminals attached to that Litterbox. They are cleaned up the next time the stopped Litterbox is entered, before the new set of mounts is applied. The shared directory itself is read-only inside the container; only the explicitly mounted project directories are writable. Landlock grants each terminal access to the mounts that exist when it starts, so a terminal that was already open before another terminal added a mount may need to be restarted to access the new project.
 
+### 7. Headless hosts & custom confirmation hooks
+
+Litterbox targets Wayland desktop hosts by default, but also supports headless Linux hosts (without Wayland or X11):
+
+- **Headless build (no GUI dependencies):** The built-in `eframe` confirmation dialog is gated behind a default-enabled `gui` Cargo feature. Build without it using:
+  ```bash
+  ./compile.sh --release --headless
+  # or inside a Podman build container:
+  ./build.sh --headless
+  # or directly:
+  cd litterbox && cargo build --release --no-default-features
+  ```
+- **Headless containers (`expose_wayland: false`):** During `litterbox build`, Wayland pass-through is only offered when a Wayland socket exists on the host (defaulting to `true` on Wayland hosts and `false` on headless hosts). When `expose_wayland: false`, no Wayland socket or environment variables are mounted and `xwayland-satellite` is not started.
+- **Headless SSH keys (Option A — `--no-confirm`):** When no graphical display and no confirmation hook are available, keys attached with `litterbox keys attach KEY_NAME LBX_NAME --no-confirm` continue to work without prompts. Keys requiring confirmation are cleanly declined and a warning is printed on `litterbox enter`.
+- **Custom confirmation hooks (Option B):** You can plug in any host-side executable or script by setting `confirm_command` in the container's settings (`$XDG_CONFIG_HOME/litterbox/definitions/<name>.ron`), which `litterbox build` prompts for when creating or updating a Litterbox:
+  ```ron
+  confirm_command: Some("/home/user/.local/bin/lbx-confirm"),
+  ```
+  You can also override it with the `LITTERBOX_CONFIRM_COMMAND` environment variable (highest precedence). Both `confirm_command` and `LITTERBOX_CONFIRM_COMMAND` are read once when the host daemon starts—on the **first** `litterbox enter` for a stopped container. Passing `LITTERBOX_CONFIRM_COMMAND` to a later `litterbox enter` while the container is already running does not change the active daemon; stop the container first or export the variable in your shell profile.
+
+  The command is split using shell-style quoting (no shell is spawned) and receives these environment variables:
+  - `LITTERBOX_NAME`: Name of the Litterbox making the request.
+  - `LITTERBOX_REQUEST`: One of `Sign`, `RequestKeys`, `AddKeys`, `RemoveKeys`, `RemoveAllKeys`, `Lock`, `Unlock`.
+  - `LITTERBOX_KEY_NAME`: Name of the SSH key (set when known, unset otherwise).
+  - `LITTERBOX_EXTENDED_APPROVALS`: `"1"` when `ApprovedFor10s` / `ApprovedForSession` apply (`Sign`, `RequestKeys`), `"0"` otherwise.
+  - `LITTERBOX_RESPONSE_FIFO`: Path to a private per-request named pipe (FIFO) managed by Litterbox. Useful for out-of-band UIs like `tmux display-popup` that do not forward `stdout`.
+
+  Write one of `Approved`, `Declined`, `ApprovedFor10s`, or `ApprovedForSession` (case-insensitive) either to `$LITTERBOX_RESPONSE_FIFO` or to `stdout`, and exit `0`. Any non-zero exit code or unrecognized output fails closed (`Declined`).
+
+  Example `tmux display-popup` hook script (note: the daemon inherits `$TMUX` from the first `litterbox enter`; if `$TMUX` is unset, `tmux` connects to the default server socket):
+  ```sh
+  #!/bin/sh
+  exec tmux display-popup -E -w 60 -h 8 \
+    -e "LITTERBOX_NAME=$LITTERBOX_NAME" \
+    -e "LITTERBOX_REQUEST=$LITTERBOX_REQUEST" \
+    -e "LITTERBOX_KEY_NAME=$LITTERBOX_KEY_NAME" \
+    -e "LITTERBOX_RESPONSE_FIFO=$LITTERBOX_RESPONSE_FIFO" \
+    'printf "Litterbox %s requests %s %s\n[a]pprove / [t]10s / [s]ession / [d]ecline: " \
+       "$LITTERBOX_NAME" "$LITTERBOX_REQUEST" "$LITTERBOX_KEY_NAME"
+     read -r ans
+     case "$ans" in
+       a) echo Approved ;;
+       t) echo ApprovedFor10s ;;
+       s) echo ApprovedForSession ;;
+       *) echo Declined ;;
+     esac > "$LITTERBOX_RESPONSE_FIFO"'
+  ```
+
 ## Comparison to alternatives
 
 ### Full Virtual Machine

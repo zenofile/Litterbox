@@ -5,10 +5,30 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::{agent, env, files, keys::Keys, podman::is_container_running};
+use crate::{
+    agent, env, files, keys::Keys, podman::is_container_running, settings::LitterboxSettings,
+};
 
 pub fn start(lbx_name: &str) -> Result<()> {
+    let settings = LitterboxSettings::load(lbx_name)?;
+    let confirmer = agent::resolve_confirmer(
+        LitterboxSettings::effective_confirm_command(settings.as_ref()).as_deref(),
+    )?;
+
     let keys = Keys::load()?;
+    if matches!(confirmer, agent::Confirmer::Disabled) {
+        let confirmed = keys.confirmed_key_names(lbx_name);
+        if !confirmed.is_empty() {
+            eprintln!(
+                "Warning: No graphical display or confirmation hook is configured. \
+                 SSH keys requiring confirmation ({}) will be declined. \
+                 Attach them with `--no-confirm`, set `confirm_command` in the container settings, \
+                 or set `LITTERBOX_CONFIRM_COMMAND`.",
+                confirmed.join(", ")
+            );
+        }
+    }
+
     let password = keys.password_if_needed(lbx_name)?;
     let log_file_out = files::daemon_log_file(lbx_name)?;
     let log_file_err = log_file_out.try_clone()?;
@@ -49,9 +69,14 @@ pub async fn run(lbx_name: &str, password: &str) -> Result<()> {
     files::write_file(&daemon_lock, &my_pid.to_string())
         .context("Failed to write daemon lock file")?;
 
+    let settings = LitterboxSettings::load(lbx_name)?;
+    let confirmer = agent::resolve_confirmer(
+        LitterboxSettings::effective_confirm_command(settings.as_ref()).as_deref(),
+    )?;
+
     let keys = Keys::load()?;
     let agent_keys = keys.decrypt_attached_keys(lbx_name, password);
-    agent::start_ssh_agent(lbx_name, &agent_keys).await?;
+    agent::start_ssh_agent(lbx_name, &agent_keys, confirmer).await?;
 
     let session_lock = files::SessionLockFile::for_litterbox(lbx_name)?;
 
