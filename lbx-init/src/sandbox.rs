@@ -3,6 +3,7 @@ use landlock::{
     ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, path_beneath_rules,
 };
 use log::{debug, error};
+use shared::entrypoint::{LBX_INIT_PATH, SESSION_LOCK_PATH};
 use std::path::PathBuf;
 
 pub fn apply_landlock(allowed_mounts: &[PathBuf]) -> Result<()> {
@@ -41,10 +42,10 @@ pub fn apply_landlock(allowed_mounts: &[PathBuf]) -> Result<()> {
         .add_rules(path_beneath_rules(root_dirs, access_all))?
         .add_rules(path_beneath_rules(["/"], AccessFs::ReadDir))?
         .add_rules(path_beneath_rules(
-            ["/lbx-init", "/prep-home.sh"],
+            [LBX_INIT_PATH, "/prep-home.sh"],
             AccessFs::Execute | AccessFs::ReadFile,
         ))?
-        .add_rules(path_beneath_rules(["/session.lock"], AccessFs::ReadFile))?
+        .add_rules(path_beneath_rules([SESSION_LOCK_PATH], AccessFs::ReadFile))?
         .add_rules(path_beneath_rules(allowed_mounts, access_all))?;
 
     match ruleset.restrict_self() {

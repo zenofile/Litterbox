@@ -22,6 +22,8 @@ pub fn is_set(var: &'static str) -> bool {
     std::env::var(var).is_ok()
 }
 
+pub const UNCONFINE_LANDLOCK_VAR: &str = "LBX_UNCONFINE_LANDLOCK";
+
 pub fn unconfine_landlock() -> bool {
-    is_set("LBX_UNCONFINE_LANDLOCK")
+    is_set(UNCONFINE_LANDLOCK_VAR)
 }

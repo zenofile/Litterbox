@@ -211,16 +211,16 @@ mod tests {
             ("COLORTERM", Some("truecolor")),
         ]);
         let vars = EnvPreset::Term.resolve_env_vars();
-        assert!(vars.contains(&"TERM=xterm-ghostty".to_string()));
-        assert!(vars.contains(&"COLORTERM=truecolor".to_string()));
+        assert!(vars.iter().any(|v| v == "TERM=xterm-ghostty"));
+        assert!(vars.iter().any(|v| v == "COLORTERM=truecolor"));
     }
 
     #[test]
     fn test_locale_preset() {
         let _guard = EnvGuard::set(&[("LANG", Some("en_US.UTF-8")), ("LC_COLLATE", Some("C"))]);
         let vars = EnvPreset::Locale.resolve_env_vars();
-        assert!(vars.contains(&"LANG=en_US.UTF-8".to_string()));
-        assert!(vars.contains(&"LC_COLLATE=C".to_string()));
+        assert!(vars.iter().any(|v| v == "LANG=en_US.UTF-8"));
+        assert!(vars.iter().any(|v| v == "LC_COLLATE=C"));
     }
 
     #[test]

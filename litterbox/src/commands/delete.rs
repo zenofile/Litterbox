@@ -19,14 +19,10 @@ impl Command {
         let container = podman::get_container(lbx_name)?
             .ok_or_else(|| anyhow!("No container found for {lbx_name}"))?;
 
-        let should_delete = Confirm::new("Are you sure you want to delete this Litterbox?")
-            .with_default(false)
-            .with_help_message(
-                "This operation cannot be undone and will delete all data/state outside the home directory.",
-            )
-            .prompt();
-
-        if !should_delete.is_ok_and(|x| x) {
+        if !confirm_deletion(
+            "Are you sure you want to delete this Litterbox?",
+            "This operation cannot be undone and will delete all data/state outside the home directory.",
+        ) {
             eprintln!("Okay, the Litterbox won't be deleted!");
             return Ok(());
         }
@@ -51,13 +47,10 @@ impl Command {
 
         let home_path = files::lbx_home_path(lbx_name)?;
         if home_path.exists() {
-            let should_delete_home =
-                Confirm::new("Do you want to delete the home directory for this Litterbox?")
-                    .with_default(false)
-                    .with_help_message(&format!("This will delete {home_path:?}"))
-                    .prompt();
-
-            if should_delete_home.is_ok_and(|x| x) {
+            if confirm_deletion(
+                "Do you want to delete the home directory for this Litterbox?",
+                &format!("This will delete {home_path:?}"),
+            ) {
                 fs::remove_dir_all(&home_path)?;
                 info!("Home directory deleted!");
             } else {
@@ -68,13 +61,10 @@ impl Command {
         let dockerfile_path = files::dockerfile_path(lbx_name)?;
         let settings_path = files::settings_path(lbx_name)?;
         if dockerfile_path.exists() || settings_path.exists() {
-            let should_delete_definition =
-                Confirm::new("Do you want to delete the definition files for this Litterbox?")
-                    .with_default(false)
-                    .with_help_message("This will delete the Dockerfile and settings file")
-                    .prompt();
-
-            if should_delete_definition.is_ok_and(|x| x) {
+            if confirm_deletion(
+                "Do you want to delete the definition files for this Litterbox?",
+                "This will delete the Dockerfile and settings file",
+            ) {
                 if files::remove_file_if_exists(&dockerfile_path)? {
                     info!("Dockerfile deleted!");
                 }
@@ -88,4 +78,12 @@ impl Command {
 
         Ok(())
     }
+}
+
+fn confirm_deletion(message: &str, help: &str) -> bool {
+    Confirm::new(message)
+        .with_default(false)
+        .with_help_message(help)
+        .prompt()
+        .is_ok_and(|confirmed| confirmed)
 }

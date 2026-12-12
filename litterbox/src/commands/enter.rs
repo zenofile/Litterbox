@@ -4,13 +4,13 @@ use crate::{
     mounts,
     podman::{self, Container, ExecOptions},
     settings::LitterboxSettings,
-    utils::podman_name,
+    utils::{self, podman_name},
 };
 use anyhow::{Result, anyhow, ensure};
 use clap::Args;
 use log::{debug, info, warn};
 use nix::unistd::Pid;
-use shared::entrypoint::CommonEntrypointOptions;
+use shared::entrypoint::{CONTAINER_ROOT_HOME, CommonEntrypointOptions};
 use std::path::PathBuf;
 
 /// Enter an existing Litterbox
@@ -171,20 +171,18 @@ impl Command {
         let env_vars = resolve_enter_env_vars(&self.env_preset, &self.env, self.opts.root);
         let additional_flags = parse_additional_flags(&self.additional_flags)?;
 
-        tokio::runtime::Runtime::new()
-            .expect("Tokio runtime should start")
-            .block_on(podman::exec_entrypoint(
-                &container_id,
-                ExecOptions {
-                    interactive: self.interactive,
-                    tty: self.tty,
-                    workdir,
-                    allow_paths,
-                    env_vars,
-                    additional_flags,
-                    opts: self.opts,
-                },
-            ))?;
+        utils::block_on(podman::exec_entrypoint(
+            &container_id,
+            ExecOptions {
+                interactive: self.interactive,
+                tty: self.tty,
+                workdir,
+                allow_paths,
+                env_vars,
+                additional_flags,
+                opts: self.opts,
+            },
+        ))?;
 
         session_guard.finish()?;
 
@@ -297,7 +295,7 @@ fn resolve_workdir(
 ) -> Option<PathBuf> {
     explicit_workdir
         .or(first_mount_path)
-        .or_else(|| is_root.then(|| PathBuf::from("/root")))
+        .or_else(|| is_root.then(|| PathBuf::from(CONTAINER_ROOT_HOME)))
 }
 
 fn resolve_enter_env_vars(
@@ -317,7 +315,7 @@ fn resolve_enter_env_vars(
         }
     }
     if is_root && !env_vars.iter().any(|v| v.starts_with("HOME=")) {
-        env_vars.push("HOME=/root".to_string());
+        env_vars.push(format!("HOME={CONTAINER_ROOT_HOME}"));
     }
     env_vars
 }
@@ -325,16 +323,9 @@ fn resolve_enter_env_vars(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::FromArgMatches;
 
     fn parse(args: &[&str]) -> Command {
-        let mut command = clap::Command::new("enter");
-        command = <Command as clap::Args>::augment_args(command);
-        let matches = command
-            .try_get_matches_from(args)
-            .expect("arguments should parse");
-
-        Command::from_arg_matches(&matches).expect("arguments should convert")
+        crate::commands::parse_args_for_test("enter", args)
     }
 
     #[test]

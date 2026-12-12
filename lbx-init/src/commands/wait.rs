@@ -5,6 +5,7 @@ use nix::sys::{
     inotify::{AddWatchFlags, InitFlags, Inotify},
     wait::{WaitPidFlag, WaitStatus, waitpid},
 };
+use shared::entrypoint::SESSION_LOCK_PATH;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
@@ -18,7 +19,7 @@ impl Command {
     pub fn run(self) -> Result<()> {
         crate::sandbox::apply_landlock(&[])?;
 
-        let session_lock_path = Path::new("/session.lock");
+        let session_lock_path = Path::new(SESSION_LOCK_PATH);
         let inotify = Inotify::init(InitFlags::empty())?;
         inotify.add_watch(session_lock_path, AddWatchFlags::IN_MODIFY)?;
 
@@ -27,77 +28,84 @@ impl Command {
         let satellite_pid = start_xwayland_satellite();
 
         debug!("Waiting for sessions to end");
-
-        loop {
-            match std::fs::read_to_string(session_lock_path) {
-                Ok(content) => {
-                    if content.trim().is_empty() {
-                        break;
-                    }
-                }
-
-                Err(e) if e.kind() == ErrorKind::NotFound => break,
-
-                Err(e) => {
-                    log::error!("Failed to read session lock file: {e}");
-                    break;
-                }
-            }
-
-            let _ = inotify.read_events()?;
-        }
+        wait_for_sessions_to_end(session_lock_path, &inotify)?;
 
         debug!("Waiting on unwaited-for child processes");
-
-        // `lbx-init entrypoint` sends them over here.
-        loop {
-            match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::Exited(pid, status)) => {
-                    debug!("Child process {pid} exited: {status}");
-                }
-
-                Ok(WaitStatus::Signaled(pid, signal, _)) => {
-                    debug!("Child process {pid} was killed with signal {signal}");
-                }
-
-                Ok(WaitStatus::StillAlive) => {
-                    // No more zombies ready to reap. Check if any non-xwayland children remain.
-                    let has_other_children = fs::read_to_string("/proc/self/task/self/children")
-                        .ok()
-                        .map(|content| {
-                            content
-                                .split_whitespace()
-                                .filter_map(|s| s.parse::<i32>().ok())
-                                .any(|pid| satellite_pid != Some(pid))
-                        })
-                        .unwrap_or(false);
-
-                    if has_other_children {
-                        thread::sleep(Duration::from_secs(1));
-                    } else {
-                        debug!("Only xwayland daemon left, quitting");
-                        break;
-                    }
-                }
-
-                Ok(status) => {
-                    warn!("Child signaled with unhandled status: {status:?}");
-                }
-
-                Err(nix::errno::Errno::ECHILD) => {
-                    debug!("Received ECHILD: No remaining unwaited-for child processes");
-
-                    break;
-                }
-
-                Err(cause) => bail!(cause),
-            }
-        }
+        reap_remaining_children(satellite_pid)?;
 
         info!("Litterbox has finished");
 
         Ok(())
     }
+}
+
+fn wait_for_sessions_to_end(session_lock_path: &Path, inotify: &Inotify) -> Result<()> {
+    loop {
+        match fs::read_to_string(session_lock_path) {
+            Ok(content) if content.trim().is_empty() => break,
+            Ok(_) => {}
+
+            Err(e) if e.kind() == ErrorKind::NotFound => break,
+
+            Err(e) => {
+                log::error!("Failed to read session lock file: {e}");
+                break;
+            }
+        }
+
+        let _ = inotify.read_events()?;
+    }
+
+    Ok(())
+}
+
+fn reap_remaining_children(satellite_pid: Option<i32>) -> Result<()> {
+    // `lbx-init entrypoint` sends them over here.
+    loop {
+        match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::Exited(pid, status)) => {
+                debug!("Child process {pid} exited: {status}");
+            }
+
+            Ok(WaitStatus::Signaled(pid, signal, _)) => {
+                debug!("Child process {pid} was killed with signal {signal}");
+            }
+
+            Ok(WaitStatus::StillAlive) => {
+                // No more zombies ready to reap. Check if any non-xwayland children remain.
+                let has_others = fs::read_to_string("/proc/self/task/self/children")
+                    .ok()
+                    .is_some_and(|content| has_other_children(&content, satellite_pid));
+
+                if has_others {
+                    thread::sleep(Duration::from_secs(1));
+                } else {
+                    debug!("Only xwayland daemon left, quitting");
+                    break;
+                }
+            }
+
+            Ok(status) => {
+                warn!("Child signaled with unhandled status: {status:?}");
+            }
+
+            Err(nix::errno::Errno::ECHILD) => {
+                debug!("Received ECHILD: No remaining unwaited-for child processes");
+                break;
+            }
+
+            Err(cause) => bail!(cause),
+        }
+    }
+
+    Ok(())
+}
+
+fn has_other_children(proc_children: &str, ignored_pid: Option<i32>) -> bool {
+    proc_children
+        .split_whitespace()
+        .filter_map(|s| s.parse::<i32>().ok())
+        .any(|pid| ignored_pid != Some(pid))
 }
 
 fn start_xwayland_satellite() -> Option<i32> {
@@ -121,5 +129,19 @@ fn start_xwayland_satellite() -> Option<i32> {
             warn!("Failed to start xwayland-satellite: {e}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_non_xwayland_children() {
+        assert!(!has_other_children("", Some(42)));
+        assert!(!has_other_children("42", Some(42)));
+        assert!(has_other_children("42 99", Some(42)));
+        assert!(has_other_children("42", None));
+        assert!(!has_other_children("not-a-pid", Some(42)));
     }
 }

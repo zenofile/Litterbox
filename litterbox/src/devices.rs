@@ -1,14 +1,21 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use log::{debug, info};
 use nix::sys::stat::{SFlag, major, minor, stat};
 use std::ffi::OsStr;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    files::lbx_home_path,
+    files::{ensure_parent_dir, lbx_home_path},
     utils::{announce_sudo, run_sudo},
 };
+
+fn device_node_type(mode: SFlag, device_path: &str) -> Result<&'static str> {
+    match mode & SFlag::S_IFMT {
+        SFlag::S_IFBLK => Ok("b"),
+        SFlag::S_IFCHR => Ok("c"),
+        _ => bail!("Path {device_path:?} is neither a block nor a character device"),
+    }
+}
 
 fn mknod(major_num: u64, minor_num: u64, dev_type: &str, path: &Path) -> Result<()> {
     announce_sudo("create a device node");
@@ -31,12 +38,12 @@ pub fn attach_device(lbx_name: &str, device_path: &str) -> Result<PathBuf> {
     let sub_path = device_path
         .strip_prefix("/dev/")
         .with_context(|| format!("Invalid device path: {device_path}"))?;
-    debug!("sub_path: {:#?}", sub_path);
+    debug!("sub_path: {sub_path:#?}");
 
     let lbx_path = lbx_home_path(lbx_name)?;
-    debug!("lbx_path: {:#?}", lbx_path);
+    debug!("lbx_path: {lbx_path:#?}");
     let dest_path = lbx_path.join("dev").join(sub_path);
-    debug!("dest_path: {:#?}", dest_path);
+    debug!("dest_path: {dest_path:#?}");
 
     let metadata = stat(device_path).context("Failed to stat device")?;
     let rdev = metadata.st_rdev;
@@ -44,26 +51,27 @@ pub fn attach_device(lbx_name: &str, device_path: &str) -> Result<PathBuf> {
 
     let major_num = major(rdev);
     let minor_num = minor(rdev);
-    let dev_type = match kind {
-        t if t.contains(SFlag::S_IFBLK) => "b",
-        t if t.contains(SFlag::S_IFCHR) => "c",
-        _ => "unknown",
-    };
+    let dev_type = device_node_type(kind, device_path)?;
 
-    debug!("Device Path: {}", device_path);
-    info!(
-        "Device Type: {}, Major: {}, Minor: {}",
-        dev_type, major_num, minor_num
-    );
+    debug!("Device Path: {device_path}");
+    info!("Device Type: {dev_type}, Major: {major_num}, Minor: {minor_num}");
 
-    // Ensure that the path for the destination file exists
-    let output_dir = dest_path
-        .parent()
-        .expect("Destination path should have parent.");
-    fs::create_dir_all(output_dir).context("Failed to create output directory")?;
+    ensure_parent_dir(&dest_path)?;
     debug!("Output dir ready!");
 
     mknod(major_num, minor_num, dev_type, &dest_path)?;
     // TODO: maybe we also need to set the owner and permissions
     Ok(dest_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_block_and_char_devices_and_rejects_regular_files() {
+        assert_eq!(device_node_type(SFlag::S_IFBLK, "/dev/sda").unwrap(), "b");
+        assert_eq!(device_node_type(SFlag::S_IFCHR, "/dev/null").unwrap(), "c");
+        assert!(device_node_type(SFlag::S_IFREG, "/dev/regular").is_err());
+    }
 }

@@ -26,15 +26,7 @@ use crate::{
 };
 
 /// Directory inside the container where dynamically mounted projects appear.
-pub const CONTAINER_SHARED_DIR: &str = "/home/user/shared";
-
-/// Value of the `work.litterbox.shared` label for containers that were
-/// created with the shared mount and slave propagation enabled.
-pub const SHARED_MOUNT_LABEL: &str = "ready";
-
-/// Value used when the shared mount exists but its source did not have the
-/// propagation properties needed for dynamic mounts at creation time.
-pub const SHARED_MOUNT_CONFIGURED: &str = "configured";
+pub use shared::entrypoint::CONTAINER_SHARED_DIR;
 
 #[derive(Debug, Clone)]
 pub struct ResolvedMount {
@@ -49,10 +41,7 @@ pub struct MountLock(#[allow(dead_code)] Flock<fs::File>);
 
 pub fn lock(lbx_name: &str) -> Result<MountLock> {
     let path = files::mount_lock_path(lbx_name)?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create mount lock directory {parent:?}"))?;
-    }
+    files::ensure_parent_dir(&path)?;
 
     let file = fs::OpenOptions::new()
         .create(true)

@@ -3,9 +3,12 @@ use anyhow::Result;
 use clap::Args;
 use std::path::PathBuf;
 
+/// Export a private key in unencrypted OpenSSH format
 #[derive(Args, Debug)]
 pub struct Command {
+    /// The name of the key
     key_name: String,
+    /// The destination file path
     path: PathBuf,
 }
 

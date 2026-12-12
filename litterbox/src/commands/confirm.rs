@@ -99,7 +99,7 @@ fn dialog_inner_size(user_request: UserRequest, has_key_name: bool) -> egui::Vec
 }
 
 /// Ask the user to confirm a request (for internal use)
-#[derive(Args, Debug)]
+#[derive(Args, Debug, PartialEq, Eq)]
 pub struct Command {
     /// The request that the user needs to confirm
     #[arg(long)]
@@ -112,6 +112,22 @@ pub struct Command {
     /// Optional name of the SSH key being used
     #[arg(long)]
     key_name: Option<String>,
+}
+
+/// Build the CLI arguments to invoke the internal `confirm` subcommand.
+pub fn cli_args(request: UserRequest, lbx_name: &str, key_name: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "confirm".to_owned(),
+        "--request".to_owned(),
+        request.to_string(),
+        "--lbx-name".to_owned(),
+        lbx_name.to_owned(),
+    ];
+    if let Some(key_name) = key_name {
+        args.push("--key-name".to_owned());
+        args.push(key_name.to_owned());
+    }
+    args
 }
 
 impl Command {
@@ -215,25 +231,19 @@ mod tests {
     }
 
     #[test]
-    fn clap_parses_user_request_directly() {
-        use clap::FromArgMatches;
-
-        let cmd = <Command as clap::Args>::augment_args(clap::Command::new("confirm"));
-        let matches = cmd
-            .try_get_matches_from([
-                "confirm",
-                "--request",
-                "Sign",
-                "--lbx-name",
-                "dev",
-                "--key-name",
-                "my-key",
-            ])
-            .unwrap();
-        let parsed = Command::from_arg_matches(&matches).unwrap();
-
+    fn cli_args_round_trip_through_clap() {
+        let with_key = cli_args(UserRequest::Sign, "dev", Some("my-key"));
+        let arg_refs: Vec<&str> = with_key.iter().map(String::as_str).collect();
+        let parsed: Command = crate::commands::parse_args_for_test("confirm", &arg_refs);
         assert_eq!(parsed.request, UserRequest::Sign);
         assert_eq!(parsed.lbx_name, "dev");
         assert_eq!(parsed.key_name.as_deref(), Some("my-key"));
+
+        let without_key = cli_args(UserRequest::RequestKeys, "dev", None);
+        let arg_refs: Vec<&str> = without_key.iter().map(String::as_str).collect();
+        let parsed: Command = crate::commands::parse_args_for_test("confirm", &arg_refs);
+        assert_eq!(parsed.request, UserRequest::RequestKeys);
+        assert_eq!(parsed.lbx_name, "dev");
+        assert_eq!(parsed.key_name, None);
     }
 }
