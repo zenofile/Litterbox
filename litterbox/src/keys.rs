@@ -25,23 +25,24 @@ fn key_to_openssh(key: &PrivateKey) -> Result<String> {
     Ok(key.to_openssh(LineEnding::LF)?.to_string())
 }
 
-fn hash_password(password: &str) -> String {
+fn hash_password(password: &str) -> Result<String> {
     use argon2::password_hash::PasswordHasher;
 
     Argon2::default()
         .hash_password(password.as_bytes())
-        .expect("Passwords should be hashable")
-        .to_string()
+        .map(|hash| hash.to_string())
+        .map_err(|err| anyhow!("Failed to hash password: {err}"))
 }
 
-fn check_password(password: &str, hash: &str) -> bool {
+fn check_password(password: &str, hash: &str) -> Result<bool> {
     use argon2::password_hash::{PasswordVerifier, phc::PasswordHash};
 
-    let parsed_hash = PasswordHash::new(hash).expect("Passwords should have valid hashes");
+    let parsed_hash =
+        PasswordHash::new(hash).map_err(|err| anyhow!("Stored password hash is invalid: {err}"))?;
 
-    Argon2::default()
+    Ok(Argon2::default()
         .verify_password(password.as_bytes(), &parsed_hash)
-        .is_ok()
+        .is_ok())
 }
 
 fn prompt_masked_password(label: &str, with_confirmation: bool) -> Result<String> {
@@ -62,13 +63,13 @@ struct Key {
 }
 
 impl Key {
-    fn new(name: &str, password: &str, private_key: &PrivateKey) -> Self {
-        Self {
+    fn new(name: &str, password: &str, private_key: &PrivateKey) -> Result<Self> {
+        Ok(Self {
             name: name.to_owned(),
-            encrypted_key: Self::encrypt(private_key, password),
+            encrypted_key: Self::encrypt(private_key, password)?,
             attached_litterboxes: Vec::new(),
             no_confirm_litterboxes: Vec::new(),
-        }
+        })
     }
 
     fn is_attached(&self, lbx_name: &str) -> bool {
@@ -84,6 +85,8 @@ impl Key {
     }
 
     fn attach(&mut self, lbx_name: &str, no_confirm: bool) -> Result<AttachOutcome> {
+        files::validate_lbx_name(lbx_name)?;
+
         if self.is_attached(lbx_name) {
             if self.is_no_confirm(lbx_name) == no_confirm {
                 bail!(
@@ -116,20 +119,14 @@ impl Key {
             .retain(|name| !to_remove.contains(name));
     }
 
-    fn encrypt(private_key: &PrivateKey, password: &str) -> Vec<u8> {
+    fn encrypt(private_key: &PrivateKey, password: &str) -> Result<Vec<u8>> {
         encode_pkcs8_encrypted(password.as_bytes(), 10, private_key)
-            .expect("Keys should be encryptable")
+            .map_err(|err| anyhow!("Failed to encrypt SSH key: {err}"))
     }
 
-    fn decrypt(&self, password: &str) -> PrivateKey {
+    fn decrypt(&self, password: &str) -> Result<PrivateKey> {
         decode_pkcs8(&self.encrypted_key, Some(password.as_bytes()))
-            .expect("Key should have been encrypted with user password")
-    }
-
-    fn change_password(&mut self, old_password: &str, new_password: &str) {
-        let decrypted = self.decrypt(old_password);
-
-        self.encrypted_key = Self::encrypt(&decrypted, new_password);
+            .map_err(|err| anyhow!("Failed to decrypt SSH key \"{}\": {err}", self.name))
     }
 }
 
@@ -181,7 +178,7 @@ impl Keys {
     fn save_to_file(&self) -> Result<()> {
         let path = files::keyfile_path()?;
         let contents = ron::ser::to_string(self).context("failed to serialise keys")?;
-        files::write_file(&path, &contents)
+        files::write_private_file(&path, &contents)
     }
 
     fn init_default() -> Result<Self> {
@@ -189,7 +186,7 @@ impl Keys {
         let password = prompt_masked_password("Password:", true)?;
         let s = Self {
             version: 2,
-            password_hash: hash_password(&password),
+            password_hash: hash_password(&password)?,
             keys: Vec::new(),
         };
 
@@ -197,11 +194,11 @@ impl Keys {
         Ok(s)
     }
 
-    pub fn load() -> Result<Self> {
+    /// Load an existing keyfile without prompting to create a new one.
+    pub fn load_existing() -> Result<Option<Self>> {
         let keyfile = files::keyfile_path()?;
         if !keyfile.exists() {
-            eprintln!("Keys file does not exist yet. A new one will be created.");
-            return Self::init_default();
+            return Ok(None);
         }
 
         let contents = files::read_file(keyfile.as_path())?;
@@ -228,22 +225,45 @@ impl Keys {
             );
         }
 
-        Ok(keys)
+        Ok(Some(keys))
+    }
+
+    pub fn load() -> Result<Self> {
+        if let Some(keys) = Self::load_existing()? {
+            return Ok(keys);
+        }
+
+        eprintln!("Keys file does not exist yet. A new one will be created.");
+        Self::init_default()
     }
 
     pub fn summaries(&self) -> Vec<KeySummary> {
         self.keys.iter().map(KeySummary::from).collect()
     }
 
+    fn reencrypt_all(&mut self, old_password: &str, new_password: &str) -> Result<()> {
+        let reencrypted: Vec<Vec<u8>> = self
+            .keys
+            .iter()
+            .map(|key| {
+                let decrypted = key.decrypt(old_password)?;
+                Key::encrypt(&decrypted, new_password)
+            })
+            .collect::<Result<_>>()?;
+        let new_hash = hash_password(new_password)?;
+
+        for (key, encrypted_key) in self.keys.iter_mut().zip(reencrypted) {
+            key.encrypted_key = encrypted_key;
+        }
+        self.password_hash = new_hash;
+        Ok(())
+    }
+
     pub fn change_password(&mut self) -> Result<()> {
         let old_password = self.prompt_password()?;
         let new_password = prompt_masked_password("New password:", true)?;
 
-        for key in &mut self.keys {
-            key.change_password(&old_password, &new_password);
-        }
-
-        self.password_hash = hash_password(&new_password);
+        self.reencrypt_all(&old_password, &new_password)?;
         self.save_to_file()?;
         Ok(())
     }
@@ -254,7 +274,7 @@ impl Keys {
         loop {
             let password = prompt_masked_password("Password:", false)?;
 
-            if check_password(&password, &self.password_hash) {
+            if check_password(&password, &self.password_hash)? {
                 return Ok(password);
             } else {
                 eprintln!("The provided password is not correct. Please try again.");
@@ -309,8 +329,9 @@ impl Keys {
 
         let private_key = generate_private_key();
         let password = self.prompt_password()?;
+        let encrypted_key = Key::encrypt(&private_key, &password)?;
         let key = self.require_key_mut(key_name)?;
-        key.encrypted_key = Key::encrypt(&private_key, &password);
+        key.encrypted_key = encrypted_key;
         let is_attached = !key.attached_litterboxes.is_empty();
         self.save_to_file()?;
 
@@ -326,7 +347,7 @@ impl Keys {
 
     fn add(&mut self, key_name: &str, private_key: &PrivateKey) -> Result<()> {
         let password = self.prompt_password()?;
-        let key = Key::new(key_name, &password, private_key);
+        let key = Key::new(key_name, &password, private_key)?;
 
         self.keys.push(key);
         self.save_to_file()
@@ -440,13 +461,15 @@ impl Keys {
         }
     }
 
-    pub fn decrypt_attached_keys(&self, lbx_name: &str, password: &str) -> Vec<AgentKey> {
+    pub fn decrypt_attached_keys(&self, lbx_name: &str, password: &str) -> Result<Vec<AgentKey>> {
         self.attached_keys(lbx_name)
             .into_iter()
-            .map(|key| AgentKey {
-                name: key.name.clone(),
-                private_key: key.decrypt(password),
-                require_confirm: !key.is_no_confirm(lbx_name),
+            .map(|key| {
+                Ok(AgentKey {
+                    name: key.name.clone(),
+                    private_key: key.decrypt(password)?,
+                    require_confirm: !key.is_no_confirm(lbx_name),
+                })
             })
             .collect()
     }
@@ -454,7 +477,7 @@ impl Keys {
     fn decrypt_key(&self, key_name: &str) -> Result<PrivateKey> {
         let key = self.require_key(key_name)?;
         let keys_password = self.prompt_password()?;
-        Ok(key.decrypt(&keys_password))
+        key.decrypt(&keys_password)
     }
 
     pub fn print(&self, key_name: &str, private: bool) -> Result<()> {
@@ -474,7 +497,7 @@ impl Keys {
         let decrypted = self.decrypt_key(key_name)?;
         let output = key_to_openssh(&decrypted)?;
 
-        files::write_file(path, &output)?;
+        files::write_private_file(path, &output)?;
         eprintln!("Warning: The exported private key is unencrypted. Store it in a secure place!");
         eprintln!("Exported key \"{key_name}\" to {path:?}");
 
@@ -526,11 +549,12 @@ mod tests {
     #[test]
     fn can_hash_and_verify_password() {
         let password = "some_random_pass";
-        let hash = hash_password(password);
+        let hash = hash_password(password).unwrap();
         assert_ne!(password, &hash);
 
-        assert!(check_password(password, &hash));
-        assert!(!check_password("wrong_pass", &hash));
+        assert!(check_password(password, &hash).unwrap());
+        assert!(!check_password("wrong_pass", &hash).unwrap());
+        assert!(check_password(password, "not-a-valid-phc-hash").is_err());
     }
 
     #[test]
@@ -539,13 +563,14 @@ mod tests {
         let original_key = generate_private_key();
 
         let encrypted_key = Key {
-            name: String::new(),
-            encrypted_key: Key::encrypt(&original_key, password),
+            name: "test-key".to_string(),
+            encrypted_key: Key::encrypt(&original_key, password).unwrap(),
             attached_litterboxes: Vec::new(),
             no_confirm_litterboxes: Vec::new(),
         };
-        let decrypted_key = encrypted_key.decrypt(password);
+        let decrypted_key = encrypted_key.decrypt(password).unwrap();
         assert_eq!(decrypted_key, original_key);
+        assert!(encrypted_key.decrypt("WrongPassword").is_err());
     }
 
     #[test]
@@ -650,11 +675,11 @@ mod tests {
 
         let mut keys = Keys {
             version: 2,
-            password_hash: hash_password(password),
+            password_hash: hash_password(password).unwrap(),
             keys: vec![
-                Key::new("confirm-key", password, &key_a),
-                Key::new("auto-key", password, &key_b),
-                Key::new("other-key", password, &key_c),
+                Key::new("confirm-key", password, &key_a).unwrap(),
+                Key::new("auto-key", password, &key_b).unwrap(),
+                Key::new("other-key", password, &key_c).unwrap(),
             ],
         };
 
@@ -662,7 +687,7 @@ mod tests {
         keys.attach_in_memory("auto-key", "box1", true).unwrap();
         keys.attach_in_memory("other-key", "box2", false).unwrap();
 
-        let decrypted = keys.decrypt_attached_keys("box1", password);
+        let decrypted = keys.decrypt_attached_keys("box1", password).unwrap();
         assert_eq!(decrypted.len(), 2);
         assert_eq!(decrypted[0].name, "confirm-key");
         assert!(decrypted[0].require_confirm);
@@ -672,11 +697,29 @@ mod tests {
         assert!(!decrypted[1].require_confirm);
         assert_eq!(decrypted[1].private_key, key_b);
 
+        assert!(keys.decrypt_attached_keys("box1", "wrong-secret").is_err());
+
+        // Atomic password change keeps keys untouched on error and updates all on success.
+        assert!(keys.reencrypt_all("wrong-secret", "new-secret").is_err());
+        assert!(keys.decrypt_attached_keys("box1", password).is_ok());
+
+        keys.reencrypt_all(password, "new-secret").unwrap();
+        assert!(check_password("new-secret", &keys.password_hash).unwrap());
+        assert_eq!(
+            keys.decrypt_attached_keys("box1", "new-secret").unwrap()[0].private_key,
+            key_a
+        );
+
         assert_eq!(keys.confirmed_key_names("box1"), vec!["confirm-key"]);
         assert_eq!(keys.confirmed_key_names("box2"), vec!["other-key"]);
         assert!(keys.confirmed_key_names("box3").is_empty());
 
         let err = keys.require_key("missing").unwrap_err();
         assert_eq!(err.to_string(), "Key \"missing\" does not exist");
+
+        assert!(
+            keys.attach_in_memory("confirm-key", "../bad", false)
+                .is_err()
+        );
     }
 }

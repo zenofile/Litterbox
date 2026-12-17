@@ -342,6 +342,7 @@ fn mount_bind(source: &Path, target: &Path) -> Result<()> {
         [
             OsStr::new("mount"),
             OsStr::new("--bind"),
+            OsStr::new("--"),
             source.as_os_str(),
             target.as_os_str(),
         ],
@@ -354,6 +355,7 @@ fn make_rshared(path: &Path) -> Result<()> {
         [
             OsStr::new("mount"),
             OsStr::new("--make-rshared"),
+            OsStr::new("--"),
             path.as_os_str(),
         ],
         &format!("sudo mount --make-rshared {path:?}"),

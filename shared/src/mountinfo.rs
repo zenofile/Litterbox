@@ -213,6 +213,16 @@ mod tests {
         // Component-wise prefix matching: /home/user2 is not inside /home/user.
         let deepest = deepest_mount_containing(Path::new("/home/user2/project"), &mounts).unwrap();
         assert_eq!(deepest.mount_point, PathBuf::from("/home"));
+
+        // Stacked mounts at the same mount point resolve to the topmost (last) entry.
+        let stacked = concat!(
+            "1 0 0:1 / /run/user/1000 rw - tmpfs tmpfs rw\n",
+            "2 1 0:1 / /run/user/1000 rw shared:9 - tmpfs tmpfs rw\n",
+        );
+        let stacked_mounts = parse_mountinfo(stacked.as_bytes()).unwrap();
+        let top = deepest_mount_containing(Path::new("/run/user/1000/litterbox"), &stacked_mounts)
+            .unwrap();
+        assert!(top.is_shared());
     }
 
     #[test]

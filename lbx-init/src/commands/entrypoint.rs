@@ -20,8 +20,8 @@ use shared::entrypoint::{
 use shared::env;
 use std::{
     ffi::OsStr,
-    os::unix::{fs::symlink, prelude::ExitStatusExt},
-    process::{Command as ProcessCommand, ExitStatus, Stdio},
+    os::unix::fs::symlink,
+    process::{Command as ProcessCommand, Stdio},
     sync::mpsc::RecvTimeoutError,
     time::Duration,
 };
@@ -54,10 +54,13 @@ impl Command {
         let current_home = std::env::var("HOME").ok();
         let mut cmd = build_shell_command(&shell, &self.args.opts, current_home.as_deref());
 
+        // Set subreaper before spawning so fast-exiting commands cannot orphan
+        // background children before we are ready to reap them.
+        set_child_subreaper(true).context("failed to make process child subreaper")?;
+
         let shell_child = cmd.spawn().context("Failed to launch shell")?;
         let shell_pid = Pid::from_raw(shell_child.id() as i32);
 
-        set_child_subreaper(true).context("failed to make process child subreaper")?;
         reap_children(shell_pid, cmd.get_program(), self.args.opts.wait)
     }
 }
@@ -128,20 +131,18 @@ fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour)
 
     loop {
         match waitpid(None, Some(waitpid_flags)) {
-            Ok(WaitStatus::Exited(pid, status)) => {
-                let status = ExitStatus::from_raw(status);
-
+            Ok(WaitStatus::Exited(pid, exit_code)) => {
                 if pid == shell_pid {
-                    debug!("Login shell {program:?} (PID: {pid}) exited: {status}");
+                    debug!("Login shell {program:?} (PID: {pid}) exited with status {exit_code}");
 
-                    if !status.success() {
-                        bail!("Failed to execute {program:?}");
+                    if exit_code != 0 {
+                        bail!("Failed to execute {program:?} (exit status {exit_code})");
                     }
 
                     // Activate the `WaitStatus::StillAlive` arm.
                     waitpid_flags |= WaitPidFlag::WNOHANG;
                 } else {
-                    debug!("Child process {pid} exited: {status}");
+                    debug!("Child process {pid} exited with status {exit_code}");
                 }
             }
 
@@ -187,6 +188,8 @@ fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour)
                 warn!("Child signaled with unhandled status: {status:?}");
             }
 
+            Err(nix::errno::Errno::EINTR) => continue,
+
             Err(nix::errno::Errno::ECHILD) => {
                 debug!("Received ECHILD: No remaining unwaited-for child processes");
                 break;
@@ -208,9 +211,16 @@ fn terminate_background_processes() -> Result<()> {
 
     std::thread::spawn(move || {
         loop {
-            if let Err(nix::errno::Errno::ECHILD) = waitpid(None, None) {
-                debug!("All orphaned processes exited within 10 seconds");
-                break;
+            match waitpid(None, None) {
+                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                Err(nix::errno::Errno::ECHILD) => {
+                    debug!("All orphaned processes exited within 10 seconds");
+                    break;
+                }
+                Err(cause) => {
+                    warn!("waitpid failed while terminating background processes: {cause}");
+                    break;
+                }
             }
         }
 

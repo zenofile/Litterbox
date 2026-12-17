@@ -2,7 +2,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use russh::keys::*;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "gui", test))]
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -452,7 +454,7 @@ fn spawn_agent_server(
         // Keep the socket guard alive so the file is not removed while serving.
         let _ssh_sock = ssh_sock;
 
-        let _ = russh::keys::agent::server::serve(
+        if let Err(err) = russh::keys::agent::server::serve(
             tokio_stream::wrappers::UnixListenerStream::new(listener),
             AskAgent {
                 lbx_name,
@@ -460,8 +462,37 @@ fn spawn_agent_server(
                 agent_state,
             },
         )
-        .await;
+        .await
+        {
+            log::error!("SSH agent server stopped with error: {err}");
+        }
     })
+}
+
+/// Handle to a running SSH agent background task.
+///
+/// Aborts the server task on drop so failed startup or unexpected exits never
+/// leave an unlocked agent listening in the background.
+pub struct AgentServer {
+    task: Option<JoinHandle<()>>,
+}
+
+impl AgentServer {
+    /// Abort the server task and wait for it to finish dropping its socket file.
+    pub async fn shutdown(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for AgentServer {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 async fn register_identities(
@@ -511,7 +542,9 @@ pub async fn start_ssh_agent(
     lbx_name: &str,
     keys: &[AgentKey],
     confirmer: Confirmer,
-) -> Result<PathBuf> {
+) -> Result<AgentServer> {
+    use std::os::unix::fs::PermissionsExt;
+
     let agent_state = Arc::new(AgentState::default());
 
     let ssh_sock = SshSockFile::new(lbx_name)?;
@@ -520,19 +553,23 @@ pub async fn start_ssh_agent(
     log::debug!("Binding SSH socket: {agent_path:#?}");
     let listener =
         tokio::net::UnixListener::bind(&agent_path).context("Failed to bind SSH agent socket")?;
+    std::fs::set_permissions(&agent_path, std::fs::Permissions::from_mode(0o600))
+        .context("Failed to set permissions on SSH agent socket")?;
 
-    spawn_agent_server(
-        listener,
-        lbx_name.to_owned(),
-        confirmer,
-        agent_state.clone(),
-        Some(ssh_sock),
-    );
+    let server = AgentServer {
+        task: Some(spawn_agent_server(
+            listener,
+            lbx_name.to_owned(),
+            confirmer,
+            agent_state.clone(),
+            Some(ssh_sock),
+        )),
+    };
 
     log::debug!("agent_path: {agent_path:#?}");
     register_identities(&agent_path, &agent_state, keys).await?;
 
-    Ok(agent_path)
+    Ok(server)
 }
 
 #[cfg(test)]
@@ -1012,6 +1049,43 @@ mod tests {
             assert_eq!(
                 confirmer.prompt(UserRequest::Sign, "devbox", None).await,
                 None
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_ssh_agent_sets_0600_socket_and_cleans_up_on_shutdown() {
+        use crate::env::test_env::EnvGuard;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-agent-lifecycle-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _env_guard = EnvGuard::set(&[("XDG_RUNTIME_DIR", Some(dir.to_str().unwrap()))]);
+
+        let sock_path = crate::files::ssh_sock_path("devbox").unwrap();
+
+        block_on(async {
+            let server = start_ssh_agent("devbox", &[], Confirmer::Disabled)
+                .await
+                .expect("agent should start");
+
+            let mode = std::fs::metadata(&sock_path)
+                .expect("socket should exist")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+
+            server.shutdown().await;
+            assert!(
+                !sock_path.exists(),
+                "SSH socket should be removed after shutdown"
             );
         });
 

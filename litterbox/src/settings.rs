@@ -132,6 +132,12 @@ impl LitterboxSettings {
         Ok(Some(settings))
     }
 
+    /// Parse shell-quoted custom Podman arguments (using `shlex::split`).
+    pub fn parse_custom_podman_args(raw: &str) -> Result<Vec<String>> {
+        shlex::split(raw)
+            .ok_or_else(|| anyhow!("Invalid custom_podman_args syntax (unmatched quotes): {raw}"))
+    }
+
     /// Resolve the effective external confirmation hook command for a container.
     /// `LITTERBOX_CONFIRM_COMMAND` takes precedence over the container's `confirm_command`.
     pub fn effective_confirm_command(settings: Option<&Self>) -> Option<String> {
@@ -298,7 +304,9 @@ impl LitterboxSettings {
         let custom_podman_args: Option<String> = if custom_podman_args_input.trim().is_empty() {
             None
         } else {
-            Some(custom_podman_args_input.trim().to_string())
+            let trimmed = custom_podman_args_input.trim().to_string();
+            Self::parse_custom_podman_args(&trimmed)?;
+            Some(trimmed)
         };
 
         let confirm_command_input = Text::new(

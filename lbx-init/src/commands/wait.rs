@@ -22,7 +22,12 @@ impl Command {
 
         let session_lock_path = Path::new(SESSION_LOCK_PATH);
         let inotify = Inotify::init(InitFlags::empty())?;
-        inotify.add_watch(session_lock_path, AddWatchFlags::IN_MODIFY)?;
+        inotify.add_watch(
+            session_lock_path,
+            AddWatchFlags::IN_MODIFY
+                | AddWatchFlags::IN_CLOSE_WRITE
+                | AddWatchFlags::IN_DELETE_SELF,
+        )?;
 
         info!("Litterbox has started");
 
@@ -54,7 +59,11 @@ fn wait_for_sessions_to_end(session_lock_path: &Path, inotify: &Inotify) -> Resu
             }
         }
 
-        let _ = inotify.read_events()?;
+        match inotify.read_events() {
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(cause) => return Err(cause.into()),
+        }
     }
 
     Ok(())
@@ -74,11 +83,7 @@ fn reap_remaining_children(satellite_pid: Option<i32>) -> Result<()> {
 
             Ok(WaitStatus::StillAlive) => {
                 // No more zombies ready to reap. Check if any non-xwayland children remain.
-                let has_others = fs::read_to_string("/proc/self/task/self/children")
-                    .ok()
-                    .is_some_and(|content| has_other_children(&content, satellite_pid));
-
-                if has_others {
+                if has_other_live_children(satellite_pid) {
                     thread::sleep(Duration::from_secs(1));
                 } else {
                     debug!("Only xwayland daemon left, quitting");
@@ -89,6 +94,8 @@ fn reap_remaining_children(satellite_pid: Option<i32>) -> Result<()> {
             Ok(status) => {
                 warn!("Child signaled with unhandled status: {status:?}");
             }
+
+            Err(nix::errno::Errno::EINTR) => continue,
 
             Err(nix::errno::Errno::ECHILD) => {
                 debug!("Received ECHILD: No remaining unwaited-for child processes");
@@ -102,11 +109,26 @@ fn reap_remaining_children(satellite_pid: Option<i32>) -> Result<()> {
     Ok(())
 }
 
-fn has_other_children(proc_children: &str, ignored_pid: Option<i32>) -> bool {
+fn parse_child_pids(proc_children: &str) -> impl Iterator<Item = i32> + '_ {
     proc_children
         .split_whitespace()
         .filter_map(|s| s.parse::<i32>().ok())
-        .any(|pid| ignored_pid != Some(pid))
+}
+
+fn has_other_children(proc_children: &str, ignored_pid: Option<i32>) -> bool {
+    parse_child_pids(proc_children).any(|pid| ignored_pid != Some(pid))
+}
+
+fn has_other_live_children(ignored_pid: Option<i32>) -> bool {
+    let Ok(tasks) = fs::read_dir("/proc/self/task") else {
+        return false;
+    };
+
+    tasks.flatten().any(|entry| {
+        fs::read_to_string(entry.path().join("children"))
+            .ok()
+            .is_some_and(|content| has_other_children(&content, ignored_pid))
+    })
 }
 
 fn should_start_xwayland_satellite(wayland_display: Option<&OsStr>) -> bool {
@@ -153,6 +175,32 @@ mod tests {
         assert!(has_other_children("42 99", Some(42)));
         assert!(has_other_children("42", None));
         assert!(!has_other_children("not-a-pid", Some(42)));
+    }
+
+    #[test]
+    fn reads_live_child_pid_from_proc_task_children() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep should spawn");
+        let child_pid = child.id() as i32;
+
+        let detected = has_other_live_children(None);
+        let ignored = fs::read_dir("/proc/self/task")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| fs::read_to_string(entry.path().join("children")).ok())
+            .flat_map(|content| parse_child_pids(&content).collect::<Vec<_>>())
+            .any(|pid| pid == child_pid);
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(detected);
+        assert!(
+            ignored,
+            "expected {child_pid} in /proc/self/task/*/children"
+        );
     }
 
     #[test]

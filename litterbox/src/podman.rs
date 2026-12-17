@@ -251,6 +251,7 @@ pub fn get_containers() -> Result<Vec<Container>> {
 }
 
 pub fn get_container(lbx_name: &str) -> Result<Option<Container>> {
+    let lbx_name = files::validate_lbx_name(lbx_name)?;
     let containers = list_containers(&format!("label={LABEL_NAME}={lbx_name}"))?;
     take_unique(containers, "containers", lbx_name)
 }
@@ -260,6 +261,7 @@ pub fn is_container_running(lbx_name: &str) -> Result<bool> {
 }
 
 pub fn get_image(lbx_name: &str) -> Result<Option<Image>> {
+    let lbx_name = files::validate_lbx_name(lbx_name)?;
     let filter = format!("label={LABEL_NAME}={lbx_name}");
     let mut images: Vec<Image> = podman_json(&[
         "image",
@@ -299,6 +301,7 @@ pub fn validate_container_prerequisites() -> Result<()> {
 }
 
 pub fn build_image(lbx_name: &str, image_name: &str, dockerfile_path: &Path) -> Result<()> {
+    let lbx_name = files::validate_lbx_name(lbx_name)?;
     let mut cmd = Command::new("podman");
     cmd.args([
         "build",
@@ -471,7 +474,7 @@ pub fn create_container(
             .as_ref()
             .map(|(display, socket)| (display.as_str(), socket.as_path())),
         pipewire_socket.as_deref(),
-    );
+    )?;
 
     // It's best to have the image as the final argument
     cmd.arg(image);
@@ -488,7 +491,7 @@ fn append_settings_args(
     rt_dir: &Path,
     wayland: Option<(&str, &Path)>,
     pipewire_socket: Option<&Path>,
-) {
+) -> Result<()> {
     if let Some((display, socket)) = wayland {
         debug!("Appending Wayland socket args");
         cmd.args(["--env", "XDG_SESSION_TYPE=wayland"]);
@@ -549,10 +552,12 @@ fn append_settings_args(
 
     if let Some(ref custom_args) = settings.custom_podman_args {
         debug!("Appending custom podman args: {custom_args}");
-        for arg in custom_args.split_whitespace() {
+        for arg in LitterboxSettings::parse_custom_podman_args(custom_args)? {
             cmd.arg(arg);
         }
     }
+
+    Ok(())
 }
 
 /// Commit a stopped container's filesystem back to its image and recreate the
@@ -663,6 +668,7 @@ pub async fn exec_entrypoint(container_id: &str, options: ExecOptions) -> Result
         _ = exec_child.wait() => {}
         _ = tokio::signal::ctrl_c() => {
             let _ = exec_child.kill().await;
+            let _ = exec_child.wait().await;
         }
     }
 
@@ -744,7 +750,7 @@ mod tests {
             unconfine_landlock: true,
             shm_size_gb: Some(8),
             network_mode: NetworkMode::Pasta,
-            custom_podman_args: Some("--cpus 4".into()),
+            custom_podman_args: Some(r#"--cpus 4 --env "FOO=hello world""#.into()),
             confirm_command: None,
         };
         let mut cmd = Command::new("podman");
@@ -754,7 +760,8 @@ mod tests {
             Path::new("/run/user/1000"),
             Some(("wayland-0", Path::new("/host/wayland-0"))),
             Some(Path::new("/host/pipewire-0")),
-        );
+        )
+        .unwrap();
 
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(
@@ -792,7 +799,35 @@ mod tests {
                 OsStr::new("8G"),
                 OsStr::new("--cpus"),
                 OsStr::new("4"),
+                OsStr::new("--env"),
+                OsStr::new("FOO=hello world"),
             ]
+        );
+    }
+
+    #[test]
+    fn append_settings_args_rejects_unmatched_quotes_in_custom_podman_args() {
+        let settings = LitterboxSettings {
+            version: 1,
+            support_ping: false,
+            support_tuntap: false,
+            packet_forwarding: false,
+            expose_pipewire: false,
+            expose_wayland: false,
+            keep_groups: false,
+            enable_kvm: false,
+            expose_kfd: false,
+            unconfine_seccomp: false,
+            unconfine_landlock: false,
+            shm_size_gb: None,
+            network_mode: NetworkMode::Pasta,
+            custom_podman_args: Some("--env \"unclosed".into()),
+            confirm_command: None,
+        };
+        let mut cmd = Command::new("podman");
+        assert!(
+            append_settings_args(&mut cmd, &settings, Path::new("/run/user/1000"), None, None)
+                .is_err()
         );
     }
 
@@ -816,7 +851,7 @@ mod tests {
             confirm_command: None,
         };
         let mut cmd = Command::new("podman");
-        append_settings_args(&mut cmd, &settings, Path::new("/run/user/1000"), None, None);
+        append_settings_args(&mut cmd, &settings, Path::new("/run/user/1000"), None, None).unwrap();
 
         let args: Vec<_> = cmd.get_args().collect();
         assert!(args.is_empty());

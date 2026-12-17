@@ -15,7 +15,7 @@ impl Command {
     pub fn run(self) -> Result<()> {
         let mut password = String::new();
         stdin().read_to_string(&mut password)?;
-        let password = password.trim();
+        let password = password.trim_end_matches(['\r', '\n']);
 
         utils::block_on(daemon::run(&self.name, password))
     }
