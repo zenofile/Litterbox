@@ -96,8 +96,12 @@ impl Drop for SessionGuard<'_> {
 
 impl Command {
     pub fn run(self) -> Result<()> {
-        let container = ensure_container(&self.name)?;
         let requested_mounts = mounts::resolve(&self.mount)?;
+
+        // Serialise container reconciliation, session registration, daemon
+        // startup, and mount changes across concurrent `enter` invocations.
+        let mount_lock = mounts::lock(&self.name)?;
+        let container = ensure_container(&self.name)?;
         let container = reconcile_container(&self.name, container, &requested_mounts)?;
 
         let shared_configured = container.labels.is_shared_configured();
@@ -112,10 +116,6 @@ impl Command {
         let session_lock = SessionLockFile::for_litterbox(&self.name)?;
         let my_pid = Pid::this();
 
-        // Serialise session registration and mount changes. This prevents two
-        // concurrent `enter` calls from removing each other's mounts while the
-        // container is stopped.
-        let mount_lock = mounts::lock(&self.name)?;
         session_lock.cleanup_dead_pids()?;
 
         let other_sessions = session_lock.has_active_sessions()?;

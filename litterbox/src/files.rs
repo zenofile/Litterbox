@@ -1,17 +1,36 @@
-use anyhow::{Context, Result};
-use nix::fcntl::OFlag;
+use anyhow::{Context, Result, anyhow, ensure};
+use nix::fcntl::{Flock, FlockArg, OFlag};
 use nix::sys::signal::kill;
 use nix::sys::stat::Mode;
 use nix::unistd::{Pid, mkfifo};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::env;
 
 const APP_DIR_NAME: &str = "litterbox";
+
+/// Validate a Litterbox name against path traversal, CLI flag injection, and
+/// Podman label/filter injection.
+///
+/// Matches Podman's container naming rules: non-empty, starts with an ASCII
+/// alphanumeric character, and contains only ASCII alphanumerics, `.`, `_`, or `-`.
+pub fn validate_lbx_name(lbx_name: &str) -> Result<&str> {
+    let mut bytes = lbx_name.bytes();
+    let valid = matches!(bytes.next(), Some(first) if first.is_ascii_alphanumeric())
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+
+    ensure!(
+        valid,
+        "Invalid Litterbox name {lbx_name:?}: must start with an ASCII letter or digit and \
+         contain only ASCII letters, digits, '.', '_', or '-'"
+    );
+
+    Ok(lbx_name)
+}
 
 fn app_path(base: Result<PathBuf>, relative_path: &str) -> Result<PathBuf> {
     Ok(base?.join(APP_DIR_NAME).join(relative_path))
@@ -34,6 +53,7 @@ fn runtime_path(relative_path: &str) -> Result<PathBuf> {
 }
 
 pub fn dockerfile_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     config_path(&format!("definitions/{lbx_name}.Dockerfile"))
 }
 
@@ -42,19 +62,26 @@ pub fn keyfile_path() -> Result<PathBuf> {
 }
 
 pub fn lbx_home_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     data_path(&format!("homes/{lbx_name}"))
 }
 
 pub fn settings_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     config_path(&format!("definitions/{lbx_name}.ron"))
 }
 
 pub fn ssh_sock_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     runtime_path(&format!("ssh/{lbx_name}.sock"))
 }
 
 pub fn confirm_fifo_dir() -> Result<PathBuf> {
     runtime_path("confirm")
+}
+
+pub fn daemon_ready_dir() -> Result<PathBuf> {
+    runtime_path("ready")
 }
 
 /// Creates an empty file at `path` if it does not exist yet.
@@ -79,10 +106,12 @@ pub fn ensure_session_lock_file(lbx_name: &str) -> Result<()> {
 }
 
 pub fn daemon_lock_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     runtime_path(&format!("daemon-{lbx_name}.lock"))
 }
 
 pub fn session_lock_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     runtime_path(&format!("session-{lbx_name}.lock"))
 }
 
@@ -90,16 +119,19 @@ pub fn session_lock_path(lbx_name: &str) -> Result<PathBuf> {
 /// a Litterbox. It is bind-mounted into the container at
 /// [`crate::mounts::CONTAINER_SHARED_DIR`].
 pub fn mounts_dir_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     runtime_path(&format!("mounts/{lbx_name}"))
 }
 
 /// Serialises mount changes for a Litterbox across concurrent `enter`
 /// invocations.
 pub fn mount_lock_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     runtime_path(&format!("mounts-{lbx_name}.lock"))
 }
 
 pub fn daemon_log_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
     state_path(&format!("logs/daemon-{lbx_name}.log"))
 }
 
@@ -146,11 +178,80 @@ impl SessionLockFile {
     }
 
     pub fn read_pids(&self) -> Result<Vec<Pid>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(cause) if cause.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(cause) => return Err(cause.into()),
+        };
+
+        let mut locked = Flock::lock(file, FlockArg::LockShared)
+            .map_err(|(_, cause)| anyhow!("Failed to lock {:?}: {cause}", self.path))?;
+        Self::read_pids_from_file(&mut locked)
+    }
+
+    pub fn has_active_sessions(&self) -> Result<bool> {
+        Ok(!self.read_pids()?.is_empty())
+    }
+
+    pub fn add_pid(&self, pid: Pid) -> Result<()> {
+        self.update_pids(true, |pids| {
+            if pids.contains(&pid) {
+                false
+            } else {
+                pids.push(pid);
+                true
+            }
+        })
+    }
+
+    pub fn remove_pid(&self, pid: Pid) -> Result<()> {
+        self.update_pids(false, |pids| {
+            let before = pids.len();
+            pids.retain(|&p| p != pid);
+            pids.len() != before
+        })
+    }
+
+    pub fn cleanup_dead_pids(&self) -> Result<()> {
+        self.update_pids(false, |pids| {
+            let before = pids.len();
+            pids.retain(|&pid| is_pid_alive(pid));
+            pids.len() != before
+        })
+    }
+
+    fn update_pids(&self, create: bool, mutate: impl FnOnce(&mut Vec<Pid>) -> bool) -> Result<()> {
+        if create {
+            ensure_parent_dir(&self.path)?;
         }
 
-        let content = read_file(&self.path)?;
+        let file = match OpenOptions::new()
+            .create(create)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&self.path)
+        {
+            Ok(file) => file,
+            Err(cause) if !create && cause.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(cause) => return Err(cause.into()),
+        };
+
+        let mut locked = Flock::lock(file, FlockArg::LockExclusive)
+            .map_err(|(_, cause)| anyhow!("Failed to lock {:?}: {cause}", self.path))?;
+        let mut pids = Self::read_pids_from_file(&mut locked)?;
+
+        if !mutate(&mut pids) {
+            return Ok(());
+        }
+
+        Self::write_pids_in_place(&mut locked, &pids)
+    }
+
+    fn read_pids_from_file(file: &mut File) -> Result<Vec<Pid>> {
+        let mut content = String::new();
+        file.seek(SeekFrom::Start(0))?;
+        file.read_to_string(&mut content)?;
 
         content
             .lines()
@@ -164,55 +265,21 @@ impl SessionLockFile {
             .collect()
     }
 
-    pub fn has_active_sessions(&self) -> Result<bool> {
-        Ok(!self.read_pids()?.is_empty())
-    }
-
-    pub fn add_pid(&self, pid: Pid) -> Result<()> {
-        let mut pids = self.read_pids()?;
-
-        if !pids.contains(&pid) {
-            pids.push(pid);
-            self.write_pids(&pids)?;
-        }
-
-        Ok(())
-    }
-
-    pub fn remove_pid(&self, pid: Pid) -> Result<()> {
-        let mut pids = self.read_pids()?;
-
-        pids.retain(|&p| p != pid);
-        self.write_pids(&pids)
-    }
-
-    pub fn cleanup_dead_pids(&self) -> Result<()> {
-        if !self.path.exists() {
-            return Ok(());
-        }
-
-        let pids = self.read_pids()?;
-        let alive_pids: Vec<_> = pids
-            .iter()
-            .copied()
-            .filter(|&pid| is_pid_alive(pid))
-            .collect();
-
-        if pids == alive_pids {
-            return Ok(());
-        }
-
-        self.write_pids(&alive_pids)
-    }
-
-    fn write_pids(&self, pids: &[Pid]) -> Result<()> {
+    /// Rewrite the session lockfile in-place without an intermediate 0-byte
+    /// truncation window when PIDs remain, keeping the bind-mounted inode
+    /// intact for `lbx-init wait`.
+    fn write_pids_in_place(file: &mut File, pids: &[Pid]) -> Result<()> {
         let content = pids
             .iter()
             .map(|p| p.to_string())
             .collect::<Vec<_>>()
             .join("\n");
 
-        write_file(&self.path, &content)
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(content.as_bytes())?;
+        file.set_len(content.len() as u64)?;
+        file.flush()?;
+        Ok(())
     }
 }
 
@@ -240,6 +307,24 @@ pub fn ensure_parent_dir(path: &Path) -> Result<()> {
 pub fn write_file(path: &Path, contents: &str) -> Result<()> {
     ensure_parent_dir(path)?;
     fs::write(path, contents)?;
+    Ok(())
+}
+
+/// Write sensitive data (such as key files or exported private keys) with
+/// owner-only `0600` permissions.
+pub fn write_private_file(path: &Path, contents: &str) -> Result<()> {
+    ensure_parent_dir(path)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("Failed to open private file {path:?}"))?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("Failed to set permissions on {path:?}"))?;
+    file.write_all(contents.as_bytes())
+        .with_context(|| format!("Failed to write private file {path:?}"))?;
     Ok(())
 }
 
@@ -578,5 +663,99 @@ mod tests {
         // Removed on drop
         assert!(!fifo_path.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_lbx_name_accepts_valid_and_rejects_traversal_or_injection() {
+        for valid in ["dev", "my-box_1.2", "A0", "work.box-2"] {
+            assert_eq!(validate_lbx_name(valid).unwrap(), valid);
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "-flag",
+            "../escape",
+            "a/b",
+            r"a\b",
+            "a b",
+            "a=b",
+            "a,b",
+            "box\0name",
+        ] {
+            assert!(
+                validate_lbx_name(invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn write_private_file_enforces_0600_for_new_and_existing_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-private-file-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested/secret.key");
+
+        write_private_file(&path, "secret-1").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "secret-1");
+
+        // Loosen permissions and verify write_private_file tightens them again.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_private_file(&path, "secret-2").unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "secret-2");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn session_lockfile_preserves_inode_and_serializes_concurrent_updates() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::Arc;
+
+        let path = std::env::temp_dir().join(format!(
+            "litterbox-session-lock-concurrent-{}.lock",
+            std::process::id()
+        ));
+        let _ = remove_file_if_exists(&path);
+
+        let lock = Arc::new(SessionLockFile::from_path(path.clone()));
+        // Removing from a missing file should not create it.
+        lock.remove_pid(Pid::from_raw(999)).unwrap();
+        assert!(!path.exists());
+
+        lock.add_pid(Pid::from_raw(1000)).unwrap();
+        let original_ino = fs::metadata(&path).unwrap().ino();
+
+        let mut handles = Vec::new();
+        for offset in 1..=8 {
+            let lock = Arc::clone(&lock);
+            handles.push(std::thread::spawn(move || {
+                lock.add_pid(Pid::from_raw(1000 + offset)).unwrap();
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let mut pids = lock.read_pids().unwrap();
+        pids.sort_by_key(|p| p.as_raw());
+        let expected: Vec<Pid> = (1000..=1008).map(Pid::from_raw).collect();
+        assert_eq!(pids, expected);
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            original_ino,
+            "session lockfile must be updated in-place to keep bind-mount inode intact"
+        );
+
+        let _ = remove_file_if_exists(&path);
     }
 }

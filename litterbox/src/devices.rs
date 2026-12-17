@@ -1,8 +1,8 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use log::{debug, info};
 use nix::sys::stat::{SFlag, major, minor, stat};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{
     files::{ensure_parent_dir, lbx_home_path},
@@ -17,6 +17,23 @@ fn device_node_type(mode: SFlag, device_path: &str) -> Result<&'static str> {
     }
 }
 
+fn resolve_device_dest(lbx_home: &Path, device_path: &str) -> Result<PathBuf> {
+    let sub_path = device_path
+        .strip_prefix("/dev/")
+        .with_context(|| format!("Invalid device path: {device_path}"))?;
+    let rel = Path::new(sub_path);
+
+    ensure!(
+        !sub_path.is_empty()
+            && rel
+                .components()
+                .all(|component| matches!(component, Component::Normal(_))),
+        "Invalid device path: {device_path}"
+    );
+
+    Ok(lbx_home.join("dev").join(rel))
+}
+
 fn mknod(major_num: u64, minor_num: u64, dev_type: &str, path: &Path) -> Result<()> {
     announce_sudo("create a device node");
 
@@ -25,6 +42,7 @@ fn mknod(major_num: u64, minor_num: u64, dev_type: &str, path: &Path) -> Result<
     run_sudo(
         [
             OsStr::new("mknod"),
+            OsStr::new("--"),
             path.as_os_str(),
             OsStr::new(dev_type),
             OsStr::new(&major),
@@ -35,14 +53,9 @@ fn mknod(major_num: u64, minor_num: u64, dev_type: &str, path: &Path) -> Result<
 }
 
 pub fn attach_device(lbx_name: &str, device_path: &str) -> Result<PathBuf> {
-    let sub_path = device_path
-        .strip_prefix("/dev/")
-        .with_context(|| format!("Invalid device path: {device_path}"))?;
-    debug!("sub_path: {sub_path:#?}");
-
     let lbx_path = lbx_home_path(lbx_name)?;
     debug!("lbx_path: {lbx_path:#?}");
-    let dest_path = lbx_path.join("dev").join(sub_path);
+    let dest_path = resolve_device_dest(&lbx_path, device_path)?;
     debug!("dest_path: {dest_path:#?}");
 
     let metadata = stat(device_path).context("Failed to stat device")?;
@@ -73,5 +86,33 @@ mod tests {
         assert_eq!(device_node_type(SFlag::S_IFBLK, "/dev/sda").unwrap(), "b");
         assert_eq!(device_node_type(SFlag::S_IFCHR, "/dev/null").unwrap(), "c");
         assert!(device_node_type(SFlag::S_IFREG, "/dev/regular").is_err());
+    }
+
+    #[test]
+    fn resolve_device_dest_accepts_nested_dev_paths_and_blocks_traversal() {
+        let home = Path::new("/tmp/lbx-home");
+        assert_eq!(
+            resolve_device_dest(home, "/dev/null").unwrap(),
+            PathBuf::from("/tmp/lbx-home/dev/null")
+        );
+        assert_eq!(
+            resolve_device_dest(home, "/dev/snd/pcmC0D0p").unwrap(),
+            PathBuf::from("/tmp/lbx-home/dev/snd/pcmC0D0p")
+        );
+
+        for invalid in [
+            "/etc/passwd",
+            "/dev/",
+            "/dev/.",
+            "/dev/..",
+            "/dev/../../etc/evil",
+            "/dev/snd/../evil",
+            "/dev//null",
+        ] {
+            assert!(
+                resolve_device_dest(home, invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
     }
 }
