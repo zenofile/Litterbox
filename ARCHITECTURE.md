@@ -7,7 +7,7 @@
 A minimal, statically-linked binary designed to run inside Litterbox containers. It handles two commands:
 
 - **entrypoint**: Initializes the user's home directory and launches the login shell inside the container. Handles privilege dropping and wait behaviour for background processes.
-- **wait**: Blocks until the session lock file is empty (all terminals closed), then waits for child processes to exit. Also starts `xwayland-satellite` as a background daemon if it is installed and `WAYLAND_DISPLAY` is set.
+- **wait**: Blocks until the session lock file is empty (all terminals closed) and all non-`xwayland-satellite` background processes have exited, then asks any remaining process (such as `xwayland-satellite`) to exit with `SIGTERM`, force-kills it with `SIGKILL` after a grace period, and exits. Handles `SIGTERM`/`SIGINT`/`SIGHUP` so `podman stop` terminates remaining processes and exits promptly. Also starts `xwayland-satellite` as a background daemon if it is installed and `WAYLAND_DISPLAY` is set.
 
 **Key characteristics:**
 
@@ -72,9 +72,10 @@ A new short-lived process is spawned for each confirmation prompt. This isolates
 
 **Stopping:**
 
-- When the daemon detects no active sessions, it exits
-- This triggers the container's entrypoint to return
+- When all sessions close, the session lockfile becomes empty
+- The container's entrypoint (`lbx-init wait`) waits for any remaining background processes (such as those continued with `--wait background`) to exit, then terminates `xwayland-satellite` if running and exits; on `podman stop` (`SIGTERM`/`SIGINT`/`SIGHUP`), it immediately terminates remaining processes and exits
 - Podman automatically stops the container
+- The daemon detects that the container is no longer running and exits
 
 ### File System Isolation
 

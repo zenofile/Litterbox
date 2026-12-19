@@ -6,9 +6,10 @@ use anyhow::{Context as _, Result, bail};
 use clap::Args;
 use log::{debug, info, warn};
 use nix::{
+    errno::Errno,
     sys::{
         prctl::set_child_subreaper,
-        signal::{Signal, kill},
+        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
     unistd::{Gid, Pid, Uid, chown, setgid, setuid},
@@ -19,12 +20,19 @@ use shared::entrypoint::{
 };
 use shared::env;
 use std::{
+    collections::{HashSet, VecDeque},
     ffi::OsStr,
+    fs,
     os::unix::fs::symlink,
     process::{Command as ProcessCommand, Stdio},
-    sync::mpsc::RecvTimeoutError,
-    time::Duration,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
+
+const TERMINATE_GRACE_PERIOD: Duration = Duration::from_secs(10);
+const REAP_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+static INTERRUPT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Container entrypoint (for internal use)
 #[derive(Args, Debug)]
@@ -126,11 +134,69 @@ fn build_shell_command(
     cmd
 }
 
+extern "C" fn handle_interrupt_signal(_signal: i32) {
+    INTERRUPT_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+fn install_interrupt_handlers() -> Result<()> {
+    INTERRUPT_COUNT.store(0, Ordering::Relaxed);
+    let action = SigAction::new(
+        SigHandler::Handler(handle_interrupt_signal),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
+
+    for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
+        // SAFETY: handler only increments an AtomicUsize.
+        unsafe { sigaction(signal, &action) }
+            .with_context(|| format!("Failed to install handler for {signal}"))?;
+    }
+
+    Ok(())
+}
+
+fn interrupt_count() -> usize {
+    INTERRUPT_COUNT.load(Ordering::Relaxed)
+}
+
 fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour) -> Result<()> {
+    reap_children_with(
+        shell_pid,
+        program,
+        wait_behaviour,
+        |flags| waitpid(None, Some(flags)),
+        install_interrupt_handlers,
+        || interrupt_count() > 0,
+        || terminate_background_processes(TERMINATE_GRACE_PERIOD, || interrupt_count() >= 2),
+    )
+}
+
+fn reap_children_with<FWait, FInstall, FInterrupted, FTerminate>(
+    shell_pid: Pid,
+    program: &OsStr,
+    wait_behaviour: WaitBehaviour,
+    mut wait_for_child: FWait,
+    mut install_interrupt_handler: FInstall,
+    mut is_interrupted: FInterrupted,
+    mut terminate_children: FTerminate,
+) -> Result<()>
+where
+    FWait: FnMut(WaitPidFlag) -> nix::Result<WaitStatus>,
+    FInstall: FnMut() -> Result<()>,
+    FInterrupted: FnMut() -> bool,
+    FTerminate: FnMut() -> Result<()>,
+{
     let mut waitpid_flags = WaitPidFlag::empty();
+    let mut waiting_in_foreground = false;
 
     loop {
-        match waitpid(None, Some(waitpid_flags)) {
+        if waiting_in_foreground && is_interrupted() {
+            info!("Interrupt received; terminating background processes...");
+            terminate_children()?;
+            break;
+        }
+
+        match wait_for_child(waitpid_flags) {
             Ok(WaitStatus::Exited(pid, exit_code)) => {
                 if pid == shell_pid {
                     debug!("Login shell {program:?} (PID: {pid}) exited with status {exit_code}");
@@ -165,9 +231,9 @@ fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour)
 
                 match wait_behaviour {
                     WaitBehaviour::Foreground => {
-                        // The default SIGINT behavior is to terminate the
-                        // process.
-                        info!("Press CTRL+C to exit.");
+                        install_interrupt_handler()?;
+                        waiting_in_foreground = true;
+                        info!("Press CTRL+C to terminate background processes and exit.");
                     }
 
                     WaitBehaviour::Background => {
@@ -178,7 +244,7 @@ fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour)
                     }
 
                     WaitBehaviour::Kill => {
-                        terminate_background_processes()?;
+                        terminate_children()?;
                         break;
                     }
                 }
@@ -188,9 +254,9 @@ fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour)
                 warn!("Child signaled with unhandled status: {status:?}");
             }
 
-            Err(nix::errno::Errno::EINTR) => continue,
+            Err(Errno::EINTR) => continue,
 
-            Err(nix::errno::Errno::ECHILD) => {
+            Err(Errno::ECHILD) => {
                 debug!("Received ECHILD: No remaining unwaited-for child processes");
                 break;
             }
@@ -202,35 +268,128 @@ fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour)
     Ok(())
 }
 
-fn terminate_background_processes() -> Result<()> {
-    // Explicitly kill the process and its children. Pid of 0 wouldn't work
-    // because orphaned processes have different group IDs.
-    kill(Pid::from_raw(-1), Signal::SIGTERM).context("Kill child processes")?;
+fn read_direct_child_pids(pid: i32) -> Vec<i32> {
+    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
 
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    tasks
+        .flatten()
+        .filter_map(|entry| fs::read_to_string(entry.path().join("children")).ok())
+        .flat_map(|content| {
+            content
+                .split_whitespace()
+                .filter_map(|s| s.parse::<i32>().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
 
-    std::thread::spawn(move || {
-        loop {
-            match waitpid(None, None) {
-                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
-                Err(nix::errno::Errno::ECHILD) => {
-                    debug!("All orphaned processes exited within 10 seconds");
-                    break;
-                }
-                Err(cause) => {
-                    warn!("waitpid failed while terminating background processes: {cause}");
-                    break;
-                }
+fn collect_descendant_pids(root_pid: i32) -> Vec<i32> {
+    let mut descendants = Vec::new();
+    let mut visited = HashSet::from([root_pid]);
+    let mut queue = VecDeque::from([root_pid]);
+
+    while let Some(pid) = queue.pop_front() {
+        for child_pid in read_direct_child_pids(pid) {
+            if visited.insert(child_pid) {
+                descendants.push(child_pid);
+                queue.push_back(child_pid);
             }
         }
+    }
 
-        let _ = tx.try_send(());
-    });
+    descendants
+}
 
-    if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(10)) {
-        warn!("SIGTERM failed to kill background processes in 10 seconds, resorting to SIGKILL");
+fn signal_pids(pids: &[i32], signal: Signal) -> Result<()> {
+    for &pid in pids {
+        match kill(Pid::from_raw(pid), signal) {
+            Ok(()) | Err(Errno::ESRCH) => {}
+            Err(cause) => {
+                bail!("Failed to send {signal} to child process {pid}: {cause}");
+            }
+        }
+    }
 
-        kill(Pid::from_raw(-1), Signal::SIGKILL).context("Kill child processes")?;
+    Ok(())
+}
+
+/// Reap all exited children without blocking. Returns `Ok(true)` when no
+/// child processes remain (`ECHILD`).
+fn reap_available_children() -> Result<bool> {
+    loop {
+        match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::Exited(pid, exit_code)) => {
+                debug!("Child process {pid} exited with status {exit_code}");
+            }
+            Ok(WaitStatus::Signaled(pid, signal, _)) => {
+                debug!("Child process {pid} was killed with signal {signal}");
+            }
+            Ok(WaitStatus::StillAlive) => return Ok(false),
+            Ok(status) => {
+                warn!("Child signaled with unhandled status: {status:?}");
+            }
+            Err(Errno::EINTR) => continue,
+            Err(Errno::ECHILD) => return Ok(true),
+            Err(cause) => bail!(cause),
+        }
+    }
+}
+
+fn terminate_background_processes(
+    grace_period: Duration,
+    mut force_kill_requested: impl FnMut() -> bool,
+) -> Result<()> {
+    if reap_available_children()? {
+        return Ok(());
+    }
+
+    // Signal only descendants of this entrypoint session so other concurrent
+    // sessions or backgrounded tasks in the same container are left untouched.
+    let self_pid = std::process::id() as i32;
+    let descendants = collect_descendant_pids(self_pid);
+    signal_pids(&descendants, Signal::SIGTERM)?;
+
+    let deadline = Instant::now() + grace_period;
+    loop {
+        if reap_available_children()? {
+            debug!("All background processes exited after SIGTERM");
+            return Ok(());
+        }
+
+        if force_kill_requested() {
+            warn!("Second interrupt received; sending SIGKILL to remaining background processes");
+            break;
+        }
+
+        if Instant::now() >= deadline {
+            warn!(
+                "SIGTERM failed to kill background processes in {} seconds, resorting to SIGKILL",
+                grace_period.as_secs()
+            );
+            break;
+        }
+
+        std::thread::sleep(REAP_POLL_INTERVAL);
+    }
+
+    let kill_deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        let remaining = collect_descendant_pids(self_pid);
+        signal_pids(&remaining, Signal::SIGKILL)?;
+
+        if reap_available_children()? {
+            debug!("All background processes exited after SIGKILL");
+            return Ok(());
+        }
+
+        if Instant::now() >= kill_deadline {
+            warn!("Some background processes survived SIGKILL; exiting anyway");
+            break;
+        }
+
+        std::thread::sleep(REAP_POLL_INTERVAL);
     }
 
     Ok(())
@@ -281,5 +440,174 @@ mod tests {
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&(OsStr::new("RUST_LOG"), None)));
         assert!(envs.contains(&(OsStr::new("HOME"), Some(OsStr::new(CONTAINER_ROOT_HOME)))));
+    }
+
+    #[test]
+    fn foreground_wait_terminates_background_processes_on_interrupt() {
+        let shell_pid = Pid::from_raw(100);
+        let mut events = std::collections::VecDeque::from([
+            Ok(WaitStatus::Exited(shell_pid, 0)),
+            Ok(WaitStatus::StillAlive),
+            Err(nix::errno::Errno::EINTR),
+            Err(nix::errno::Errno::ECHILD),
+        ]);
+        let mut handler_installed = false;
+        let interrupted = std::cell::Cell::new(false);
+        let mut terminated = false;
+
+        reap_children_with(
+            shell_pid,
+            OsStr::new("/bin/bash"),
+            WaitBehaviour::Foreground,
+            |_flags| {
+                let next = events.pop_front().unwrap();
+                if matches!(next, Err(nix::errno::Errno::EINTR)) {
+                    interrupted.set(true);
+                }
+                next
+            },
+            || {
+                handler_installed = true;
+                Ok(())
+            },
+            || interrupted.get(),
+            || {
+                terminated = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(
+            handler_installed,
+            "foreground wait must install an interrupt handler once the shell exits"
+        );
+        assert!(
+            terminated,
+            "foreground wait must terminate background processes when interrupted"
+        );
+    }
+
+    #[test]
+    fn foreground_wait_exits_without_terminating_when_children_finish_normally() {
+        let shell_pid = Pid::from_raw(100);
+        let child_pid = Pid::from_raw(101);
+        let mut events = VecDeque::from([
+            Ok(WaitStatus::Exited(shell_pid, 0)),
+            Ok(WaitStatus::StillAlive),
+            Ok(WaitStatus::Exited(child_pid, 0)),
+            Err(Errno::ECHILD),
+        ]);
+        let mut handler_installed = false;
+        let mut terminated = false;
+
+        reap_children_with(
+            shell_pid,
+            OsStr::new("/bin/bash"),
+            WaitBehaviour::Foreground,
+            |_| events.pop_front().unwrap(),
+            || {
+                handler_installed = true;
+                Ok(())
+            },
+            || false,
+            || {
+                terminated = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(handler_installed);
+        assert!(!terminated);
+    }
+
+    #[test]
+    fn background_and_kill_wait_behaviours_handle_remaining_children() {
+        let shell_pid = Pid::from_raw(100);
+
+        // Background leaves processes running without installing interrupt handlers.
+        let mut bg_events = VecDeque::from([
+            Ok(WaitStatus::Exited(shell_pid, 0)),
+            Ok(WaitStatus::StillAlive),
+        ]);
+        let mut bg_handler = false;
+        let mut bg_terminated = false;
+        reap_children_with(
+            shell_pid,
+            OsStr::new("/bin/bash"),
+            WaitBehaviour::Background,
+            |_| bg_events.pop_front().unwrap(),
+            || {
+                bg_handler = true;
+                Ok(())
+            },
+            || false,
+            || {
+                bg_terminated = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!bg_handler);
+        assert!(!bg_terminated);
+
+        // Kill terminates immediately without installing interrupt handlers.
+        let mut kill_events = VecDeque::from([
+            Ok(WaitStatus::Exited(shell_pid, 0)),
+            Ok(WaitStatus::StillAlive),
+        ]);
+        let mut kill_handler = false;
+        let mut kill_terminated = false;
+        reap_children_with(
+            shell_pid,
+            OsStr::new("/bin/bash"),
+            WaitBehaviour::Kill,
+            |_| kill_events.pop_front().unwrap(),
+            || {
+                kill_handler = true;
+                Ok(())
+            },
+            || false,
+            || {
+                kill_terminated = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!kill_handler);
+        assert!(kill_terminated);
+    }
+
+    #[test]
+    fn collect_descendant_pids_finds_nested_children_and_signal_pids_stops_them() {
+        let mut parent = ProcessCommand::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .spawn()
+            .expect("sh should spawn");
+        let parent_pid = parent.id() as i32;
+
+        // Wait briefly for `sh` to fork `sleep`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let descendants = loop {
+            let pids = collect_descendant_pids(parent_pid);
+            if !pids.is_empty() || Instant::now() >= deadline {
+                break pids;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+
+        assert!(
+            !descendants.is_empty(),
+            "expected at least one descendant of sh (PID {parent_pid})"
+        );
+        assert!(!descendants.contains(&parent_pid));
+
+        let mut all_to_stop = vec![parent_pid];
+        all_to_stop.extend_from_slice(&descendants);
+        signal_pids(&all_to_stop, Signal::SIGTERM).unwrap();
+
+        let status = parent.wait().expect("parent should exit after SIGTERM");
+        assert!(!status.success());
     }
 }
