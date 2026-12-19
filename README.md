@@ -34,6 +34,7 @@ By design, Litterbox comes with AT LEAST the following limitation/vulnerabilitie
 - If you enable PipeWire support, everything running inside a Litterbox has full access to your PipeWire server. Thus, anything running inside the Litterbox could exploit vulnerabilities in PipeWire to gain full access to your system. Additionallly, anything running inside the Litterbox can use PipeWire to record audio from your microphone or play audio through your speakers.
 - Litterbox relies on Podman as its container runtime. Thus, anything running inside a Litterbox could still exploit vulnerabilities in your Podman engine to gain full access to your system.
 - By default, Litterbox only provides limited network isolation. You should therefore be very careful to not have anything sensitive and/or vulnerable accessible on your network.
+- If D-Bus URL opening is enabled, anything inside a Litterbox can ask the host to open `http`/`https` URLs in your default browser (potentially unwanted or phishing links).
 - Litterbox hosts an SSH agent server powered by [russh](https://crates.io/crates/russh). The goal of this server is to provide restricted access to SSH keys inside a Litterbox through a shared socket. Thus, anything running inside a Litterbox could still exploit vulnerabilities in this library to gain full access to your system.
 - When you expose a device inside a Litterbox, you grant everything inside the Litterbox full access to that device.
 - When you explicitly mount a project directory into a Litterbox, everything inside that Litterbox can read and write the mounted project. Other directories on the host remain inaccessible unless you mount them as well.
@@ -125,7 +126,7 @@ Mounts are kept for the lifetime of the running container and are shared by all 
 
 Litterbox targets Wayland desktop hosts by default, but also supports headless Linux hosts (without Wayland or X11):
 
-- **Headless build (no GUI dependencies):** The built-in `eframe` confirmation dialog is gated behind a default-enabled `gui` Cargo feature. Build without it using:
+- **Headless build (no GUI dependencies):** The built-in `eframe` confirmation dialog is gated behind a default-enabled `gui` Cargo feature, and filtered D-Bus URL opening is gated behind the default-enabled `dbus-url-opening` feature. Build without either using:
   ```bash
   ./compile.sh --release --headless
   # or inside a Podman build container:
@@ -134,6 +135,7 @@ Litterbox targets Wayland desktop hosts by default, but also supports headless L
   cd litterbox && cargo build --release --no-default-features
   ```
 - **Headless containers (`expose_wayland: false`):** During `litterbox build`, Wayland pass-through is only offered when a Wayland socket exists on the host (defaulting to `true` on Wayland hosts and `false` on headless hosts). When `expose_wayland: false`, no Wayland socket or environment variables are mounted and `xwayland-satellite` is not started.
+- **Opening URLs:** On graphical hosts with a session bus, `litterbox build` can enable a filtered session D-Bus (`expose_dbus_open_uri`) that exposes only the desktop `OpenURI` portal for `http`/`https` URLs. The host daemon runs a private `dbus-daemon` plus a bridge, mounted as `$XDG_RUNTIME_DIR/bus`; no other host D-Bus services are reachable. Headless builds (`--no-default-features`) and headless hosts do not provide this feature. The host `dbus-daemon` binary is only needed when this option is enabled; URL opens are logged on the host and can be abused to open unwanted/phishing links, so enable it only for Litterboxes whose applications you trust.
 - **Headless SSH keys (Option A — `--no-confirm`):** When no graphical display and no confirmation hook are available, keys attached with `litterbox keys attach KEY_NAME LBX_NAME --no-confirm` continue to work without prompts. Keys requiring confirmation are cleanly declined and a warning is printed on `litterbox enter`.
 - **Custom confirmation hooks (Option B):** You can plug in any host-side executable or script by setting `confirm_command` in the container's settings (`$XDG_CONFIG_HOME/litterbox/definitions/<name>.ron`), which `litterbox build` prompts for when creating or updating a Litterbox:
   ```ron
@@ -207,7 +209,7 @@ Litterbox is still very much WIP with many missing features or required improvem
 - [ ] Add a "prune" command to get rid of dangling images.
 - [ ] Add support for more granular network settings.
 - [ ] Show SSH key name when prompting for approval. (Currently blocked by https://github.com/Eugeny/russh/issues/602)
-- [ ] Expose limited DBus access to allow applications to open URLs. Likely using [dbus-proxy](https://github.com/Pelagicore/dbus-proxy).
+- [x] Expose limited DBus access to allow applications to open URLs. (Implemented with a private session bus and filtered OpenURI portal bridge; see `docs/dbus-url-opening.md`.)
 - [ ] Add full support for running on Windows via WSL.
 - [ ] Add Dockerfile templates for more distros.
 - [ ] Add support for more hardware platforms to the installer.

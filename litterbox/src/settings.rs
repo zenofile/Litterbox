@@ -58,10 +58,14 @@ fn default_true() -> bool {
     true
 }
 
+/// Bump this whenever a new persisted settings field is added so older
+/// settings files are rewritten with the missing defaults on next load.
+const CURRENT_SETTINGS_VERSION: u32 = 2;
+
 /// Settings for a Litterbox container, persisted to disk as RON.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct LitterboxSettings {
-    /// Version of the settings format stored for future migrations
+    /// Version of the settings format, used to migrate older files when loaded.
     pub version: u32,
 
     // Original settings:
@@ -91,6 +95,8 @@ pub struct LitterboxSettings {
     pub custom_podman_args: Option<String>,
     #[serde(default)]
     pub confirm_command: Option<String>,
+    #[serde(default)]
+    pub expose_dbus_open_uri: bool,
 }
 
 impl LitterboxSettings {
@@ -128,7 +134,13 @@ impl LitterboxSettings {
         }
 
         let contents = read_file(&path)?;
-        let settings: Self = ron::from_str(&contents)?;
+        let mut settings: Self = ron::from_str(&contents)?;
+        if settings.version < CURRENT_SETTINGS_VERSION {
+            settings.version = CURRENT_SETTINGS_VERSION;
+            if let Err(err) = settings.save_to_file(lbx_name) {
+                log::warn!("Failed to rewrite migrated settings for '{lbx_name}': {err:#}");
+            }
+        }
         Ok(Some(settings))
     }
 
@@ -160,6 +172,15 @@ impl LitterboxSettings {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             })
+    }
+
+    /// Whether filtered D-Bus URL opening should be active for this
+    /// Litterbox on this host. Headless builds and headless hosts do not
+    /// expose the proxy at all.
+    pub fn dbus_url_opening_enabled(&self) -> bool {
+        self.expose_dbus_open_uri
+            && cfg!(feature = "dbus-url-opening")
+            && env::has_graphical_display()
     }
 
     /// Stable fingerprint of the container-creation settings, used to detect
@@ -276,6 +297,28 @@ impl LitterboxSettings {
             }
         };
 
+        let expose_dbus_open_uri = if cfg!(feature = "dbus-url-opening")
+            && env::has_graphical_display()
+        {
+            let default =
+                existing.map_or_else(env::host_session_bus_available, |s| s.expose_dbus_open_uri);
+            prompt_confirm(
+                "Do you want to allow applications inside this Litterbox to open URLs on the host?",
+                default,
+                Some(
+                    "Exposes a filtered session D-Bus that only allows the desktop OpenURI \
+                     portal to open http/https URLs. Requires dbus-daemon and a host session bus \
+                     (e.g. xdg-desktop-portal) at runtime.",
+                ),
+            )?
+        } else {
+            debug!(
+                "DBus URL opening is unavailable in headless builds/hosts; user not prompted to \
+                 enable it."
+            );
+            false
+        };
+
         let shm_size_default = existing.and_then(|s| s.shm_size_gb);
         let shm_size_input = Text::new("Shared memory size in GB (leave empty for default):")
             .with_default(&shm_size_default.map(|v| v.to_string()).unwrap_or_default())
@@ -330,7 +373,7 @@ impl LitterboxSettings {
         };
 
         Ok(Self {
-            version: 1,
+            version: CURRENT_SETTINGS_VERSION,
             network_mode,
             support_ping,
             support_tuntap,
@@ -345,6 +388,7 @@ impl LitterboxSettings {
             shm_size_gb,
             custom_podman_args,
             confirm_command,
+            expose_dbus_open_uri,
         })
     }
 }
@@ -394,6 +438,43 @@ mod tests {
         assert_eq!(settings.network_mode, NetworkMode::Pasta);
         assert_eq!(settings.custom_podman_args, None);
         assert_eq!(settings.confirm_command, None);
+        assert!(!settings.expose_dbus_open_uri);
+    }
+
+    #[test]
+    fn loading_legacy_settings_rewrites_file_with_current_defaults() {
+        use crate::env::test_env::EnvGuard;
+
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-settings-migration-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _env_guard = EnvGuard::set(&[("XDG_CONFIG_HOME", Some(dir.to_str().unwrap()))]);
+
+        let path = settings_path("dev").unwrap();
+        crate::files::write_file(
+            &path,
+            "(version: 1, support_ping: true, support_tuntap: false, packet_forwarding: false, expose_pipewire: true)",
+        )
+        .unwrap();
+
+        let settings = LitterboxSettings::load("dev").unwrap().unwrap();
+        assert_eq!(settings.version, CURRENT_SETTINGS_VERSION);
+        assert!(settings.support_ping);
+        assert!(!settings.expose_dbus_open_uri);
+
+        let rewritten = crate::files::read_file(&path).unwrap();
+        assert!(rewritten.contains(&format!("version: {CURRENT_SETTINGS_VERSION}")));
+        assert!(rewritten.contains("expose_dbus_open_uri: false"));
+
+        // Loading a current file does not rewrite it again.
+        crate::files::write_file(&path, &rewritten).unwrap();
+        let _ = LitterboxSettings::load("dev").unwrap().unwrap();
+        assert_eq!(crate::files::read_file(&path).unwrap(), rewritten);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

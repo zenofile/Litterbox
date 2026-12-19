@@ -23,6 +23,7 @@ A long-running daemon process manages each Litterbox. It is started automaticall
 **Responsibilities:**
 
 - Manages the SSH agent server for key access
+- Optionally runs a private `dbus-daemon` and filtered OpenURI bridge for URL opening
 - Monitors active sessions via lockfiles
 - Automatically stops the container when all sessions close
 
@@ -57,6 +58,24 @@ Litterbox implements a custom SSH agent to control key access.
 
 A new short-lived process is spawned for each confirmation prompt. This isolates GUI threading issues and allows arbitrary external confirmation hooks.
 
+### D-Bus URL Opening (Optional)
+
+When the `expose_dbus_open_uri` setting is enabled (default-on
+`dbus-url-opening` feature, graphical hosts only), the daemon starts:
+
+1. A private per-Litterbox `dbus-daemon` listening on
+   `$XDG_RUNTIME_DIR/litterbox/dbus/{name}.sock`, mounted into the container as
+   `/run/user/{uid}/bus` with `DBUS_SESSION_BUS_ADDRESS` set accordingly.
+2. A Rust `zbus` bridge (`litterbox/src/dbus_proxy.rs`) owning
+   `org.freedesktop.portal.Desktop` on that private bus. It validates
+   `http`/`https` URIs, sanitizes portal options, maps
+   `org.freedesktop.portal.Request` handles/signals/Close, and forwards only
+   `OpenURI` calls to the real host desktop portal.
+
+No other host session-bus services are exposed. Headless builds omit the
+feature entirely, and headless hosts ignore it with a warning. See
+`docs/dbus-url-opening.md` for the full design and security notes.
+
 ### Container Lifecycle
 
 **Building:**
@@ -90,6 +109,7 @@ The isolation model restricts what the container can access:
 - `/session.lock` (host's session lock, read-only) → Used for waiting
 - `/tmp/ssh-agent.sock` → SSH agent socket for key access
 - `/tmp/pipewire-0` (optional) → PipeWire socket for audio
+- `/run/user/{uid}/bus` (optional, controlled by `expose_dbus_open_uri`) → Filtered private session D-Bus socket
 - Wayland socket (optional, controlled by `expose_wayland` in `definitions/{name}.ron`) → Host's Wayland display
 
 **Isolation Boundaries:**

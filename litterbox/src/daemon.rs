@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::{
-    agent, env, files, keys::Keys, mounts, podman::is_container_running,
+    agent, dbus_proxy, env, files, keys::Keys, mounts, podman::is_container_running,
     settings::LitterboxSettings,
 };
 
@@ -211,10 +211,14 @@ async fn run_inner(
     lbx_name: &str,
     password: &str,
     daemon_lock_path: &Path,
-) -> Result<(Option<Flock<File>>, Option<agent::AgentServer>)> {
+) -> Result<(
+    Option<Flock<File>>,
+    Option<agent::AgentServer>,
+    Option<dbus_proxy::DbusProxy>,
+)> {
     let Some(daemon_lock) = acquire_daemon_lock(daemon_lock_path)? else {
         info!("Daemon already running for {}", lbx_name);
-        return Ok((None, None));
+        return Ok((None, None, None));
     };
 
     let settings = LitterboxSettings::load(lbx_name)?;
@@ -228,24 +232,51 @@ async fn run_inner(
     };
     let agent_server = agent::start_ssh_agent(lbx_name, &agent_keys, confirmer).await?;
 
-    Ok((Some(daemon_lock), Some(agent_server)))
+    let dbus_proxy = if settings.as_ref().is_some_and(|s| s.expose_dbus_open_uri) {
+        if settings
+            .as_ref()
+            .is_some_and(LitterboxSettings::dbus_url_opening_enabled)
+        {
+            match dbus_proxy::DbusProxy::start(lbx_name).await {
+                Ok(proxy) => Some(proxy),
+                Err(err) => {
+                    log::warn!(
+                        "Failed to start D-Bus URL opening proxy for '{lbx_name}'; URL opening will be unavailable: {err:#}"
+                    );
+                    None
+                }
+            }
+        } else {
+            log::warn!(
+                "D-Bus URL opening is enabled for '{lbx_name}' but is unavailable in headless builds/hosts; ignoring it."
+            );
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((Some(daemon_lock), Some(agent_server), dbus_proxy))
 }
 
 pub async fn run(lbx_name: &str, password: &str) -> Result<()> {
     let daemon_lock_path = files::daemon_lock_path(lbx_name)?;
 
-    let (daemon_lock, agent_server) = match run_inner(lbx_name, password, &daemon_lock_path).await {
-        Ok(started) => {
-            notify_ready(Ok(()));
-            started
-        }
-        Err(err) => {
-            notify_ready(Err(&err));
-            return Err(err);
-        }
-    };
+    let (daemon_lock, agent_server, dbus_proxy) =
+        match run_inner(lbx_name, password, &daemon_lock_path).await {
+            Ok(started) => {
+                notify_ready(Ok(()));
+                started
+            }
+            Err(err) => {
+                notify_ready(Err(&err));
+                return Err(err);
+            }
+        };
 
-    let (Some(_daemon_lock), Some(agent_server)) = (daemon_lock, agent_server) else {
+    let (Some(_daemon_lock), Some(agent_server), dbus_proxy) =
+        (daemon_lock, agent_server, dbus_proxy)
+    else {
         return Ok(());
     };
 
@@ -270,6 +301,9 @@ pub async fn run(lbx_name: &str, password: &str) -> Result<()> {
                     info!("Cleaning up session lockfile.");
                 }
                 agent_server.shutdown().await;
+                if let Some(proxy) = dbus_proxy {
+                    proxy.shutdown().await;
+                }
                 let _ = files::remove_file_if_exists(&daemon_lock_path);
                 break;
             }

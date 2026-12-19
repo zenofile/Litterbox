@@ -105,6 +105,36 @@ pub fn ensure_session_lock_file(lbx_name: &str) -> Result<()> {
     ensure_file_exists(&session_lock_path(lbx_name)?)
 }
 
+pub fn dbus_sock_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
+    runtime_path(&format!("dbus/{lbx_name}.sock"))
+}
+
+#[cfg(feature = "dbus-url-opening")]
+pub fn dbus_config_path(lbx_name: &str) -> Result<PathBuf> {
+    let lbx_name = validate_lbx_name(lbx_name)?;
+    runtime_path(&format!("dbus/{lbx_name}.conf"))
+}
+
+/// Makes sure a placeholder exists at the D-Bus proxy socket path so Podman
+/// has a bind-mount source before the daemon binds the real socket.
+pub fn ensure_dbus_sock_placeholder(lbx_name: &str) -> Result<()> {
+    let path = dbus_sock_path(lbx_name)?;
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    ensure_file_exists(&path)
+}
+
+/// Create a directory (and parents) and restrict it to the current user.
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)
+        .with_context(|| format!("Failed to create private directory {path:?}"))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("Failed to set permissions on {path:?}"))?;
+    Ok(())
+}
+
 pub fn daemon_lock_path(lbx_name: &str) -> Result<PathBuf> {
     let lbx_name = validate_lbx_name(lbx_name)?;
     runtime_path(&format!("daemon-{lbx_name}.lock"))
@@ -360,6 +390,45 @@ impl Drop for SshSockFile {
         match remove_file_if_exists(&self.path) {
             Ok(true) => {}
             Ok(false) => log::error!("No SSH socket file to clean up: {:#?}", self.path()),
+            Err(e) => log::error!("Failed to remove {:#?}, error: {:#?}", self.path, e),
+        }
+    }
+}
+
+/// Guards the host-side D-Bus proxy socket. Removes stale placeholders/sockets
+/// before binding and removes the socket again on drop.
+#[cfg(feature = "dbus-url-opening")]
+pub struct DbusSockFile {
+    path: PathBuf,
+}
+
+#[cfg(feature = "dbus-url-opening")]
+impl DbusSockFile {
+    pub fn new(lbx_name: &str) -> Result<Self> {
+        let path = dbus_sock_path(lbx_name)?;
+        if let Some(parent) = path.parent() {
+            ensure_private_dir(parent)?;
+        }
+
+        if fs::exists(&path)? {
+            log::debug!("Deleting old D-Bus proxy socket: {path:#?}");
+            fs::remove_file(&path)?;
+        }
+
+        Ok(Self { path })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(feature = "dbus-url-opening")]
+impl Drop for DbusSockFile {
+    fn drop(&mut self) {
+        match remove_file_if_exists(&self.path) {
+            Ok(true) => {}
+            Ok(false) => {}
             Err(e) => log::error!("Failed to remove {:#?}, error: {:#?}", self.path, e),
         }
     }

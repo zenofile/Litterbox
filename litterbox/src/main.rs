@@ -3,6 +3,7 @@ use clap::Parser;
 mod agent;
 mod commands;
 mod daemon;
+mod dbus_proxy;
 mod devices;
 mod env;
 mod files;

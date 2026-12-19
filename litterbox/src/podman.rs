@@ -380,6 +380,13 @@ pub fn create_container(
         .expose_pipewire
         .then(files::pipewire_socket_path)
         .transpose()?;
+    let dbus_url_opening = settings.dbus_url_opening_enabled();
+    let dbus_socket = dbus_url_opening
+        .then(|| files::dbus_sock_path(lbx_name))
+        .transpose()?;
+    if dbus_url_opening {
+        files::ensure_dbus_sock_placeholder(lbx_name)?;
+    }
 
     let mut cmd = Command::new("podman");
     cmd.arg("create");
@@ -474,6 +481,7 @@ pub fn create_container(
             .as_ref()
             .map(|(display, socket)| (display.as_str(), socket.as_path())),
         pipewire_socket.as_deref(),
+        dbus_socket.as_deref(),
     )?;
 
     // It's best to have the image as the final argument
@@ -491,6 +499,7 @@ fn append_settings_args(
     rt_dir: &Path,
     wayland: Option<(&str, &Path)>,
     pipewire_socket: Option<&Path>,
+    dbus_socket: Option<&Path>,
 ) -> Result<()> {
     if let Some((display, socket)) = wayland {
         debug!("Appending Wayland socket args");
@@ -502,6 +511,18 @@ fn append_settings_args(
     if let Some(socket) = pipewire_socket {
         debug!("Appending PipeWire socket args");
         push_volume(cmd, socket, rt_dir.join("pipewire-0"), None);
+    }
+
+    if let Some(socket) = dbus_socket {
+        debug!("Appending filtered session D-Bus proxy args");
+        cmd.args([
+            "--env",
+            &format!(
+                "DBUS_SESSION_BUS_ADDRESS=unix:path={}",
+                rt_dir.join("bus").to_string_lossy()
+            ),
+        ]);
+        push_volume(cmd, socket, rt_dir.join("bus"), None);
     }
 
     if settings.support_tuntap {
@@ -752,6 +773,7 @@ mod tests {
             network_mode: NetworkMode::Pasta,
             custom_podman_args: Some(r#"--cpus 4 --env "FOO=hello world""#.into()),
             confirm_command: None,
+            expose_dbus_open_uri: true,
         };
         let mut cmd = Command::new("podman");
         append_settings_args(
@@ -760,6 +782,7 @@ mod tests {
             Path::new("/run/user/1000"),
             Some(("wayland-0", Path::new("/host/wayland-0"))),
             Some(Path::new("/host/pipewire-0")),
+            Some(Path::new("/host/dbus.sock")),
         )
         .unwrap();
 
@@ -775,6 +798,10 @@ mod tests {
                 OsStr::new("/host/wayland-0:/run/user/1000/wayland-0"),
                 OsStr::new("--volume"),
                 OsStr::new("/host/pipewire-0:/run/user/1000/pipewire-0"),
+                OsStr::new("--env"),
+                OsStr::new("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"),
+                OsStr::new("--volume"),
+                OsStr::new("/host/dbus.sock:/run/user/1000/bus"),
                 OsStr::new("--device"),
                 OsStr::new("/dev/net/tun"),
                 OsStr::new("--cap-add"),
@@ -823,11 +850,19 @@ mod tests {
             network_mode: NetworkMode::Pasta,
             custom_podman_args: Some("--env \"unclosed".into()),
             confirm_command: None,
+            expose_dbus_open_uri: false,
         };
         let mut cmd = Command::new("podman");
         assert!(
-            append_settings_args(&mut cmd, &settings, Path::new("/run/user/1000"), None, None)
-                .is_err()
+            append_settings_args(
+                &mut cmd,
+                &settings,
+                Path::new("/run/user/1000"),
+                None,
+                None,
+                None
+            )
+            .is_err()
         );
     }
 
@@ -849,9 +884,18 @@ mod tests {
             network_mode: NetworkMode::Pasta,
             custom_podman_args: None,
             confirm_command: None,
+            expose_dbus_open_uri: false,
         };
         let mut cmd = Command::new("podman");
-        append_settings_args(&mut cmd, &settings, Path::new("/run/user/1000"), None, None).unwrap();
+        append_settings_args(
+            &mut cmd,
+            &settings,
+            Path::new("/run/user/1000"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         let args: Vec<_> = cmd.get_args().collect();
         assert!(args.is_empty());

@@ -5,8 +5,9 @@ edition = "2024"
 default-run = "litterbox"
 
 [features]
-default = ["gui"]
+default = ["gui", "dbus-url-opening"]
 gui = ["dep:eframe", "dep:egui_extras"]
+dbus-url-opening = ["dep:zbus"]
 
 [dependencies]
 shared = { path = "../shared" }
@@ -31,3 +32,4 @@ tabled = "0.22"
 tokio = { version = "1", features = ["process", "rt", "signal", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 rand = { version = "0.10", features = ["thread_rng"] }
+zbus = { version = "5", default-features = false, features = ["tokio"], optional = true }

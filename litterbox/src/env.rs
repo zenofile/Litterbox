@@ -131,6 +131,17 @@ pub fn has_graphical_display() -> bool {
     wayland_display_opt().is_some() || std::env::var("DISPLAY").ok().is_some_and(|v| !v.is_empty())
 }
 
+/// Best-effort check for a host session bus, used only to choose a sensible
+/// default in the build prompt. Runtime always handles a missing bus gracefully.
+pub fn host_session_bus_available() -> bool {
+    if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_ok_and(|v| !v.trim().is_empty()) {
+        return true;
+    }
+    xdg_runtime_dir()
+        .map(|dir| dir.join("bus").exists())
+        .unwrap_or(false)
+}
+
 pub fn confirm_command_env() -> Option<String> {
     std::env::var("LITTERBOX_CONFIRM_COMMAND")
         .ok()
