@@ -317,8 +317,8 @@ mod imp {
     #[zbus::interface(name = "org.freedesktop.portal.Request")]
     impl RequestIface {
         async fn close(&self, #[zbus(connection)] conn: &Connection) -> fdo::Result<()> {
-            if let Some(host_conn) = &self.host_conn {
-                if let Err(err) = host_conn
+            if let Some(host_conn) = &self.host_conn
+                && let Err(err) = host_conn
                     .call_method(
                         Some(PORTAL_DEST),
                         self.host_path.as_str(),
@@ -327,9 +327,8 @@ mod imp {
                         &(),
                     )
                     .await
-                {
-                    debug!("Host portal Request.Close failed: {err}");
-                }
+            {
+                debug!("Host portal Request.Close failed: {err}");
             }
 
             self.cancel.notify_one();
@@ -412,10 +411,10 @@ mod imp {
                     }
                 };
 
-            if let Ok(emitter) = SignalEmitter::new(&conn, local_path.as_str()) {
-                if let Err(err) = RequestIface::response(&emitter, response, results).await {
-                    warn!("Failed to relay portal response: {err}");
-                }
+            if let Ok(emitter) = SignalEmitter::new(&conn, local_path.as_str())
+                && let Err(err) = RequestIface::response(&emitter, response, results).await
+            {
+                warn!("Failed to relay portal response: {err}");
             }
         }
 
@@ -636,9 +635,11 @@ mod imp {
             assert!(config.contains("max_message_size"));
         }
 
+        type RecordedOpenUriCall = (String, String, HashMap<String, OwnedValue>);
+
         #[derive(Clone)]
         struct StubPortal {
-            calls: Arc<std::sync::Mutex<Vec<(String, String, HashMap<String, OwnedValue>)>>>,
+            calls: Arc<std::sync::Mutex<Vec<RecordedOpenUriCall>>>,
         }
 
         #[zbus::interface(name = "org.freedesktop.portal.OpenURI")]
@@ -831,10 +832,9 @@ mod imp {
                     assert_eq!(seen.len(), 1);
                     assert_eq!(seen[0].0, "");
                     assert_eq!(seen[0].1, "https://example.com/a?b=1");
-                    let keys: Vec<_> = seen[0].2.keys().cloned().collect();
-                    assert!(keys.contains(&"handle_token".to_string()));
-                    assert!(keys.contains(&"ask".to_string()));
-                    assert!(!keys.contains(&"activation_token".to_string()));
+                    assert!(seen[0].2.contains_key("handle_token"));
+                    assert!(seen[0].2.contains_key("ask"));
+                    assert!(!seen[0].2.contains_key("activation_token"));
                     let ask: bool = seen[0].2["ask"].try_clone().unwrap().try_into().unwrap();
                     assert!(ask);
                 }

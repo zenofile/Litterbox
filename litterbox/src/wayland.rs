@@ -6,7 +6,8 @@
 //! socket path in the `work.litterbox.wayland_socket` label so `enter` can
 //! recreate a stopped container when the session's socket changes.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use crate::env;
@@ -14,6 +15,19 @@ use crate::env;
 /// Names inside the container's runtime directory (`$XDG_RUNTIME_DIR`) that are
 /// mounted for other purposes and must not be shadowed by the Wayland socket.
 const RESERVED_NAMES: &[&str] = &["ssh-agent.sock", "pipewire-0", "bus"];
+
+/// Returns `true` if `name` is reserved for another Litterbox runtime socket
+/// inside `$XDG_RUNTIME_DIR`.
+pub fn is_reserved_name(name: &str) -> bool {
+    RESERVED_NAMES.contains(&name)
+}
+
+/// Returns `true` if `path` exists (following symlinks) and refers to a Unix
+/// domain socket. Rejects missing paths, directories, regular files, and other
+/// non-socket entries so they can never be bind-mounted as a Wayland display.
+pub fn is_unix_socket(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
 
 /// The host's Wayland socket and the file name it gets inside the container's
 /// runtime directory (`$XDG_RUNTIME_DIR`).
@@ -37,14 +51,54 @@ impl WaylandSocket {
             bail!("WAYLAND_DISPLAY is empty");
         }
 
+        if display.chars().any(char::is_control) {
+            bail!("WAYLAND_DISPLAY contains control characters");
+        }
+
+        if display.ends_with('/') {
+            bail!("WAYLAND_DISPLAY '{display}' must refer to a socket file, not a directory");
+        }
+
+        // Reject `.` and `..` path segments explicitly: `Path::components`
+        // normalizes away trailing/interior `.`, which would otherwise allow
+        // values like `.` or `/run/user/1000/.` to resolve to `$XDG_RUNTIME_DIR`
+        // itself and pass `file_name()`.
+        if display.split('/').any(|seg| matches!(seg, "." | "..")) {
+            bail!("WAYLAND_DISPLAY '{display}' must not contain '.' or '..' path segments");
+        }
+
         let host_path = if Path::new(display).is_absolute() {
             PathBuf::from(display)
         } else {
             let rt_dir = host_rt_dir.context(
                 "XDG_RUNTIME_DIR is not defined, so the Wayland socket cannot be located",
             )?;
+            ensure!(
+                rt_dir.is_absolute(),
+                "XDG_RUNTIME_DIR must be an absolute path, got '{}'",
+                rt_dir.display()
+            );
             rt_dir.join(display)
         };
+
+        let host_path_str = host_path.to_str().with_context(|| {
+            format!(
+                "The Wayland socket path '{}' is not valid UTF-8",
+                host_path.display()
+            )
+        })?;
+
+        if host_path_str.chars().any(char::is_control) {
+            bail!("The Wayland socket path contains control characters");
+        }
+
+        // `:` separates fields in Podman's `--volume` argument.
+        if host_path_str.contains(':') {
+            bail!(
+                "The Wayland socket path '{host_path_str}' contains ':', which cannot be mounted \
+                 into a Litterbox",
+            );
+        }
 
         let name = host_path
             .file_name()
@@ -56,16 +110,7 @@ impl WaylandSocket {
                 )
             })?;
 
-        // `:` separates fields in Podman's `--volume` argument.
-        if host_path.to_string_lossy().contains(':') {
-            bail!(
-                "The Wayland socket path '{}' contains ':', which cannot be mounted into a \
-                 Litterbox",
-                host_path.display()
-            );
-        }
-
-        if RESERVED_NAMES.contains(&name.as_str()) {
+        if is_reserved_name(&name) {
             bail!("'{name}' is reserved inside the Litterbox runtime directory");
         }
 
@@ -81,8 +126,19 @@ impl WaylandSocket {
             Err(err) => return Err(err).context("WAYLAND_DISPLAY is not valid UTF-8"),
         };
 
-        let rt_dir = env::xdg_runtime_dir().ok();
-        Self::resolve(rt_dir.as_deref(), &display).map(Some)
+        if Path::new(&display).is_absolute() {
+            return Self::resolve(None, &display).map(Some);
+        }
+
+        let rt_dir = env::xdg_runtime_dir()
+            .context("Cannot locate Wayland socket because XDG_RUNTIME_DIR is unavailable")?;
+        Self::resolve(Some(&rt_dir), &display).map(Some)
+    }
+
+    /// Returns `true` when [`Self::host_path`] currently exists as a Unix
+    /// domain socket.
+    pub fn is_available(&self) -> bool {
+        is_unix_socket(&self.host_path)
     }
 
     /// Path of the socket inside the container's runtime directory.
@@ -108,13 +164,13 @@ pub enum Action {
 
 /// Decide how to handle an existing container's recorded Wayland socket.
 ///
-/// Containers without a recorded `work.litterbox.wayland_socket` label (such as
-/// headless containers or older containers) return [`Action::Nothing`].
+/// Containers without a recorded Wayland socket (such as headless containers)
+/// return [`Action::Nothing`].
 pub fn decide(
     recorded: Option<&Path>,
     current: Option<&Path>,
     running: bool,
-    exists: impl Fn(&Path) -> bool,
+    is_available: impl Fn(&Path) -> bool,
 ) -> Action {
     let Some(recorded) = recorded else {
         return Action::Nothing;
@@ -129,14 +185,14 @@ pub fn decide(
 
     match current {
         Some(current) if current != recorded => {
-            if exists(current) {
+            if is_available(current) {
                 Action::Recreate
             } else {
                 Action::MissingSocket(current.to_owned())
             }
         }
         _ => {
-            if exists(recorded) {
+            if is_available(recorded) {
                 Action::Nothing
             } else {
                 Action::MissingSocket(recorded.to_owned())
@@ -193,9 +249,89 @@ mod tests {
 
     #[test]
     fn rejects_empty_or_invalid_display_names() {
-        assert!(WaylandSocket::resolve(host_rt(), "").is_err());
-        assert!(WaylandSocket::resolve(host_rt(), "..").is_err());
-        assert!(WaylandSocket::resolve(host_rt(), "/").is_err());
+        for invalid in [
+            "",
+            ".",
+            "./",
+            "./wayland-0",
+            "foo/.",
+            "foo/./wayland-0",
+            "/run/user/1000/.",
+            "..",
+            "../etc/passwd",
+            "/tmp/../etc/passwd",
+            "/",
+            "/tmp/",
+            "wayland-0/",
+            "wayland-0\n",
+            "wayland-0\0",
+        ] {
+            assert!(
+                WaylandSocket::resolve(host_rt(), invalid).is_err(),
+                "expected {invalid:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_relative_runtime_dir() {
+        let err = WaylandSocket::resolve(Some(Path::new("relative/rt")), "wayland-0").unwrap_err();
+        assert!(err.to_string().contains("absolute"));
+    }
+
+    #[test]
+    fn is_unix_socket_accepts_sockets_and_symlinks_but_rejects_files_and_dirs() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-wayland-socket-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let sock_path = dir.join("wayland-0");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        let sock_link = dir.join("wayland-link");
+        std::os::unix::fs::symlink(&sock_path, &sock_link).unwrap();
+
+        let regular_file = dir.join("not-a-socket");
+        std::fs::write(&regular_file, b"hello").unwrap();
+        let subdir = dir.join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let missing = dir.join("missing");
+
+        assert!(is_unix_socket(&sock_path));
+        assert!(is_unix_socket(&sock_link));
+        assert!(!is_unix_socket(&regular_file));
+        assert!(!is_unix_socket(&subdir));
+        assert!(!is_unix_socket(&missing));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn from_env_propagates_invalid_runtime_dir_and_allows_absolute_without_it() {
+        use crate::env::test_env::EnvGuard;
+
+        {
+            let _guard = EnvGuard::set(&[
+                ("WAYLAND_DISPLAY", Some("wayland-0")),
+                ("XDG_RUNTIME_DIR", Some("relative/dir")),
+            ]);
+            let err = WaylandSocket::from_env().unwrap_err();
+            let chain = format!("{err:#}");
+            assert!(chain.contains("absolute"), "unexpected error: {chain}");
+        }
+        {
+            let _guard = EnvGuard::set(&[
+                ("WAYLAND_DISPLAY", Some("/tmp/custom/wayland-0")),
+                ("XDG_RUNTIME_DIR", None),
+            ]);
+            let socket = WaylandSocket::from_env().unwrap().unwrap();
+            assert_eq!(socket.host_path, Path::new("/tmp/custom/wayland-0"));
+            assert_eq!(socket.name, "wayland-0");
+        }
     }
 
     #[test]

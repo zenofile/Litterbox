@@ -83,7 +83,7 @@ feature entirely, and headless hosts ignore it with a warning. See
 - Litterbox uses Dockerfile templates to build images
 - Images are tagged with `work.litterbox.name` label for discovery
 - Each Litterbox has both an image and a container
-- Containers record `work.litterbox.settings` (settings fingerprint), `work.litterbox.lbx_init` (host `lbx-init` path), and `work.litterbox.wayland_socket` (host Wayland socket path when `expose_wayland` is enabled); if settings change (via `litterbox settings` or editing `definitions/{name}.ron`), `lbx-init` moves to another directory, or the host Wayland socket changes between login sessions (for example, `wayland-0` to `wayland-1`), a stopped container is committed and recreated automatically (with `podman inspect` fallback for legacy containers without `work.litterbox.lbx_init`)
+- Containers record `work.litterbox.settings` (settings fingerprint), `work.litterbox.lbx_init` (host `lbx-init` path), and `work.litterbox.wayland_socket` (host Wayland socket path when `expose_wayland` is enabled); if settings change (via `litterbox settings` or editing `definitions/{name}.ron`), `lbx-init` moves to another directory, or the host Wayland socket changes between login sessions (for example, `wayland-0` to `wayland-1`), a stopped container is committed and recreated automatically (with `podman inspect` fallback for legacy containers without those labels)
 
 **Starting:**
 

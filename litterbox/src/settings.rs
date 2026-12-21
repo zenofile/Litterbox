@@ -275,9 +275,9 @@ impl LitterboxSettings {
             "This will expose the AMD Kernel Fusion Driver for GPU compute.",
         )?;
 
-        let pipewire_path = pipewire_socket_path()?;
+        let pipewire_available = pipewire_socket_path().ok().is_some_and(|p| p.exists());
         let expose_pipewire = prompt_confirm_if_available(
-            pipewire_path.exists(),
+            pipewire_available,
             existing.is_some_and(|s| s.expose_pipewire),
             "PipeWire socket",
             "Do you want to expose PipeWire inside this Litterbox?",
@@ -288,7 +288,7 @@ impl LitterboxSettings {
         let wayland_available = WaylandSocket::from_env()
             .ok()
             .flatten()
-            .is_some_and(|socket| socket.host_path.exists());
+            .is_some_and(|socket| socket.is_available());
         let expose_wayland = prompt_confirm_if_available(
             wayland_available,
             existing.is_some_and(|s| s.expose_wayland),
