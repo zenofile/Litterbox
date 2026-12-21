@@ -320,10 +320,6 @@ pub fn pipewire_socket_path() -> Result<PathBuf> {
     Ok(xdg_runtime_dir)
 }
 
-pub fn wayland_socket_path(display: &str) -> Result<PathBuf> {
-    Ok(env::xdg_runtime_dir()?.join(display))
-}
-
 pub fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -548,14 +544,6 @@ mod tests {
         assert_eq!(
             settings_path("dev").unwrap(),
             PathBuf::from("/tmp/xdg-config/litterbox/definitions/dev.ron")
-        );
-        assert_eq!(
-            wayland_socket_path("wayland-0").unwrap(),
-            PathBuf::from("/tmp/xdg-runtime/wayland-0")
-        );
-        assert_eq!(
-            wayland_socket_path("/run/custom/wayland-1").unwrap(),
-            PathBuf::from("/run/custom/wayland-1")
         );
         assert_eq!(
             lbx_home_path("dev").unwrap(),

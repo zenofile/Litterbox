@@ -117,10 +117,6 @@ pub fn xdg_state_home() -> Result<PathBuf> {
     resolve_xdg_dir(std::env::var_os("XDG_STATE_HOME"), home_dir, ".local/state")
 }
 
-pub fn wayland_display() -> Result<String> {
-    get_env("WAYLAND_DISPLAY")
-}
-
 pub fn wayland_display_opt() -> Option<String> {
     std::env::var("WAYLAND_DISPLAY")
         .ok()

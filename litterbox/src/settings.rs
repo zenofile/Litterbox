@@ -6,9 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::{fmt::Display, path::Path};
 
 use crate::env;
-use crate::files::{
-    pipewire_socket_path, read_file, settings_path, wayland_socket_path, write_file,
-};
+use crate::files::{pipewire_socket_path, read_file, settings_path, write_file};
+use crate::wayland::WaylandSocket;
 
 #[derive(Debug, Copy, Clone, Default, Selectable, Serialize, Deserialize, PartialEq)]
 pub enum NetworkMode {
@@ -286,10 +285,10 @@ impl LitterboxSettings {
             "This will allow audio applications to work inside the Litterbox.",
         )?;
 
-        let wayland_available = match env::wayland_display_opt() {
-            Some(display) => wayland_socket_path(&display)?.exists(),
-            None => false,
-        };
+        let wayland_available = WaylandSocket::from_env()
+            .ok()
+            .flatten()
+            .is_some_and(|socket| socket.host_path.exists());
         let expose_wayland = prompt_confirm_if_available(
             wayland_available,
             existing.is_some_and(|s| s.expose_wayland),

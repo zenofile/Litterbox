@@ -83,7 +83,7 @@ feature entirely, and headless hosts ignore it with a warning. See
 - Litterbox uses Dockerfile templates to build images
 - Images are tagged with `work.litterbox.name` label for discovery
 - Each Litterbox has both an image and a container
-- Containers record `work.litterbox.settings` (settings fingerprint) and `work.litterbox.lbx_init` (host `lbx-init` path); if settings change (via `litterbox settings` or editing `definitions/{name}.ron`) or `lbx-init` moves to another directory, a stopped container is committed and recreated automatically (with `podman inspect` fallback for legacy containers without `work.litterbox.lbx_init`)
+- Containers record `work.litterbox.settings` (settings fingerprint), `work.litterbox.lbx_init` (host `lbx-init` path), and `work.litterbox.wayland_socket` (host Wayland socket path when `expose_wayland` is enabled); if settings change (via `litterbox settings` or editing `definitions/{name}.ron`), `lbx-init` moves to another directory, or the host Wayland socket changes between login sessions (for example, `wayland-0` to `wayland-1`), a stopped container is committed and recreated automatically (with `podman inspect` fallback for legacy containers without `work.litterbox.lbx_init`)
 
 **Starting:**
 
@@ -111,7 +111,7 @@ The isolation model restricts what the container can access:
 - `/tmp/ssh-agent.sock` → SSH agent socket for key access
 - `/tmp/pipewire-0` (optional) → PipeWire socket for audio
 - `/run/user/{uid}/bus` (optional, controlled by `expose_dbus_open_uri`) → Filtered private session D-Bus socket
-- Wayland socket (optional, controlled by `expose_wayland` in `definitions/{name}.ron`) → Host's Wayland display
+- Wayland socket (optional, controlled by `expose_wayland` in `definitions/{name}.ron`) → Host's Wayland display (`$WAYLAND_DISPLAY`, relative to `$XDG_RUNTIME_DIR` unless absolute, mounted by basename inside the container's `$XDG_RUNTIME_DIR`)
 
 **Isolation Boundaries:**
 

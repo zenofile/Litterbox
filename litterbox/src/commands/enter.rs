@@ -5,13 +5,14 @@ use crate::{
     podman::{self, Container, ExecOptions},
     settings::LitterboxSettings,
     utils::{self, podman_name},
+    wayland,
 };
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use clap::Args;
 use log::{debug, info, warn};
 use nix::unistd::Pid;
 use shared::entrypoint::{CONTAINER_ROOT_HOME, CommonEntrypointOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Enter an existing Litterbox
 #[derive(Args, Debug)]
@@ -245,6 +246,23 @@ fn reconcile_container(
     let settings = LitterboxSettings::load(lbx_name)?;
     let lbx_init_matches =
         podman::container_matches_lbx_init(&container, &env::lbx_init_binary_path())?;
+    let wayland_action = if settings.as_ref().is_some_and(|s| !s.expose_wayland) {
+        wayland::Action::Nothing
+    } else {
+        let current_wayland = match wayland::WaylandSocket::from_env() {
+            Ok(socket) => socket.map(|s| s.host_path),
+            Err(err) => {
+                warn!("Ignoring invalid WAYLAND_DISPLAY in current session: {err:#}");
+                None
+            }
+        };
+        wayland::decide(
+            container.labels.wayland_socket.as_deref().map(Path::new),
+            current_wayland.as_deref(),
+            container.is_running(),
+            Path::exists,
+        )
+    };
 
     reconcile_container_with(
         lbx_name,
@@ -252,6 +270,7 @@ fn reconcile_container(
         settings.as_ref(),
         needs_shared_setup,
         lbx_init_matches,
+        wayland_action,
         |current, settings| podman::recreate_container(lbx_name, current, settings),
     )
 }
@@ -262,6 +281,7 @@ fn reconcile_container_with<F>(
     settings: Option<&LitterboxSettings>,
     needs_shared_setup: bool,
     lbx_init_matches: bool,
+    wayland_action: wayland::Action,
     mut recreate: F,
 ) -> Result<Container>
 where
@@ -269,6 +289,11 @@ where
 {
     let settings_changed = settings.is_some_and(|s| !container.labels.matches_settings(s));
     let lbx_init_changed = !lbx_init_matches;
+    let wayland_action = if settings.is_some_and(|s| !s.expose_wayland) {
+        wayland::Action::Nothing
+    } else {
+        wayland_action
+    };
 
     if container.is_running() {
         if settings_changed {
@@ -284,7 +309,23 @@ where
                  stopped."
             );
         }
+        if matches!(wayland_action, wayland::Action::WarnRunning) {
+            warn!(
+                "The Wayland socket for '{lbx_name}' changed, but the container is running. \
+                 Graphical applications will only be able to connect once the container is \
+                 stopped and entered again."
+            );
+        }
         return Ok(container);
+    }
+
+    if let wayland::Action::MissingSocket(path) = wayland_action {
+        bail!(
+            "The Wayland socket {} does not exist, so '{lbx_name}' cannot be started. Start a \
+             Wayland session, fix WAYLAND_DISPLAY, or disable Wayland with \
+             `litterbox settings {lbx_name}`.",
+            path.display()
+        );
     }
 
     let mut reasons = Vec::new();
@@ -296,6 +337,9 @@ where
     }
     if needs_shared_setup {
         reasons.push("dynamic mount support needed");
+    }
+    if matches!(wayland_action, wayland::Action::Recreate) {
+        reasons.push("Wayland socket changed");
     }
 
     if reasons.is_empty() {
@@ -574,6 +618,7 @@ mod tests {
                 settings: settings.map(LitterboxSettings::fingerprint),
                 shared: None,
                 lbx_init: None,
+                wayland_socket: None,
             },
             state,
         }
@@ -591,6 +636,7 @@ mod tests {
             Some(&settings),
             false,
             false,
+            wayland::Action::Nothing,
             |current, _| {
                 recreate_calls += 1;
                 let mut updated = current.clone();
@@ -616,6 +662,7 @@ mod tests {
             Some(&settings),
             true,
             false,
+            wayland::Action::Nothing,
             |current, _| {
                 recreate_calls += 1;
                 let mut updated = current.clone();
@@ -641,6 +688,7 @@ mod tests {
             Some(&settings),
             false,
             false,
+            wayland::Action::Nothing,
             |current, _| {
                 recreate_calls += 1;
                 Ok(current.clone())
@@ -655,11 +703,141 @@ mod tests {
     #[test]
     fn reconcile_errors_when_lbx_init_moved_and_settings_missing() {
         let container = test_container(podman::ContainerState::Exited, None);
-        let err = reconcile_container_with("agent", container, None, false, false, |_, _| {
-            panic!("should not recreate without settings")
-        })
+        let err = reconcile_container_with(
+            "agent",
+            container,
+            None,
+            false,
+            false,
+            wayland::Action::Nothing,
+            |_, _| panic!("should not recreate without settings"),
+        )
         .unwrap_err();
 
         assert!(err.to_string().contains("litterbox build agent"));
+    }
+
+    #[test]
+    fn reconcile_recreates_stopped_container_when_wayland_socket_changed() {
+        let settings = test_settings();
+        let container = test_container(podman::ContainerState::Exited, Some(&settings));
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            false,
+            true,
+            wayland::Action::Recreate,
+            |current, _| {
+                recreate_calls += 1;
+                let mut updated = current.clone();
+                updated.id = "new-id".into();
+                Ok(updated)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 1);
+        assert_eq!(result.id, "new-id");
+    }
+
+    #[test]
+    fn reconcile_errors_when_wayland_socket_missing() {
+        let settings = test_settings();
+        let container = test_container(podman::ContainerState::Exited, Some(&settings));
+
+        let err = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            false,
+            true,
+            wayland::Action::MissingSocket(PathBuf::from("/run/user/1000/wayland-0")),
+            |_, _| panic!("should not recreate when Wayland socket is missing"),
+        )
+        .unwrap_err();
+
+        let msg = err.to_string();
+        assert!(msg.contains("/run/user/1000/wayland-0"), "msg: {msg}");
+        assert!(msg.contains("litterbox settings agent"), "msg: {msg}");
+    }
+
+    #[test]
+    fn reconcile_skips_recreate_when_running_and_wayland_socket_changed() {
+        let settings = test_settings();
+        let container = test_container(podman::ContainerState::Running, Some(&settings));
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            false,
+            true,
+            wayland::Action::WarnRunning,
+            |current, _| {
+                recreate_calls += 1;
+                Ok(current.clone())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 0);
+        assert_eq!(result.id, "old-id");
+    }
+
+    #[test]
+    fn reconcile_allows_disabling_wayland_even_when_old_socket_missing() {
+        let mut settings = test_settings();
+        settings.expose_wayland = false;
+        let container = test_container(podman::ContainerState::Exited, None);
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            false,
+            true,
+            wayland::Action::MissingSocket(PathBuf::from("/run/user/1000/wayland-0")),
+            |current, _| {
+                recreate_calls += 1;
+                let mut updated = current.clone();
+                updated.id = "headless-id".into();
+                Ok(updated)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 1);
+        assert_eq!(result.id, "headless-id");
+    }
+
+    #[test]
+    fn reconcile_recreates_once_when_wayland_and_settings_both_changed() {
+        let settings = test_settings();
+        let container = test_container(podman::ContainerState::Exited, None);
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            false,
+            true,
+            wayland::Action::Recreate,
+            |current, _| {
+                recreate_calls += 1;
+                let mut updated = current.clone();
+                updated.id = "new-id".into();
+                Ok(updated)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 1);
+        assert_eq!(result.id, "new-id");
     }
 }

@@ -18,12 +18,14 @@ use crate::{
     env, files, mounts,
     settings::LitterboxSettings,
     utils::{extract_stdout, trace_arguments},
+    wayland::WaylandSocket,
 };
 
 const LABEL_NAME: &str = "work.litterbox.name";
 const LABEL_SETTINGS: &str = "work.litterbox.settings";
 const LABEL_SHARED: &str = "work.litterbox.shared";
 const LABEL_LBX_INIT: &str = "work.litterbox.lbx_init";
+const LABEL_WAYLAND_SOCKET: &str = "work.litterbox.wayland_socket";
 
 /// Value of `work.litterbox.shared` when the shared mount has slave propagation enabled.
 const SHARED_MOUNT_READY: &str = "ready";
@@ -85,6 +87,10 @@ pub struct ContainerLabels {
     /// Host path of the `lbx-init` binary bind-mounted at `/lbx-init`.
     #[serde(rename = "work.litterbox.lbx_init", default)]
     pub lbx_init: Option<String>,
+
+    /// Host path of the Wayland socket bind-mounted into the container.
+    #[serde(rename = "work.litterbox.wayland_socket", default)]
+    pub wayland_socket: Option<String>,
 }
 
 impl ContainerLabels {
@@ -441,9 +447,9 @@ pub fn create_container(
 
     let rt_dir = PathBuf::from(format!("/run/user/{uid}"));
     let wayland = if settings.expose_wayland {
-        let display = env::wayland_display()?;
-        let socket = files::wayland_socket_path(&display)?;
-        Some((display, socket))
+        let socket = WaylandSocket::from_env()?
+            .context("Environment variable WAYLAND_DISPLAY is not defined")?;
+        Some(socket)
     } else {
         None
     };
@@ -507,6 +513,14 @@ pub fn create_container(
     if let Some(lbx_init_str) = lbx_init.to_str() {
         cmd.args(["--label", &format!("{LABEL_LBX_INIT}={lbx_init_str}")]);
     }
+    if let Some(ref wayland_socket) = wayland
+        && let Some(host_path_str) = wayland_socket.host_path.to_str()
+    {
+        cmd.args([
+            "--label",
+            &format!("{LABEL_WAYLAND_SOCKET}={host_path_str}"),
+        ]);
+    }
     cmd.args([
         "--label",
         &format!(
@@ -568,9 +582,7 @@ pub fn create_container(
         &mut cmd,
         settings,
         &rt_dir,
-        wayland
-            .as_ref()
-            .map(|(display, socket)| (display.as_str(), socket.as_path())),
+        wayland.as_ref(),
         pipewire_socket.as_deref(),
         dbus_socket.as_deref(),
     )?;
@@ -588,15 +600,15 @@ fn append_settings_args(
     cmd: &mut Command,
     settings: &LitterboxSettings,
     rt_dir: &Path,
-    wayland: Option<(&str, &Path)>,
+    wayland: Option<&WaylandSocket>,
     pipewire_socket: Option<&Path>,
     dbus_socket: Option<&Path>,
 ) -> Result<()> {
-    if let Some((display, socket)) = wayland {
+    if let Some(socket) = wayland {
         debug!("Appending Wayland socket args");
         cmd.args(["--env", "XDG_SESSION_TYPE=wayland"]);
-        cmd.args(["--env", &format!("WAYLAND_DISPLAY={display}")]);
-        push_volume(cmd, socket, rt_dir.join(display), None);
+        cmd.args(["--env", &socket.env_arg()]);
+        push_volume(cmd, &socket.host_path, socket.container_path(rt_dir), None);
     }
 
     if let Some(socket) = pipewire_socket {
@@ -826,6 +838,7 @@ mod tests {
             settings: None,
             shared: None,
             lbx_init: None,
+            wayland_socket: None,
         };
         assert!(!legacy.is_shared_configured());
         assert!(!legacy.is_shared_ready());
@@ -835,6 +848,7 @@ mod tests {
             settings: None,
             shared: Some(SHARED_MOUNT_CONFIGURED.into()),
             lbx_init: None,
+            wayland_socket: None,
         };
         assert!(configured.is_shared_configured());
         assert!(!configured.is_shared_ready());
@@ -844,6 +858,7 @@ mod tests {
             settings: None,
             shared: Some(SHARED_MOUNT_READY.into()),
             lbx_init: None,
+            wayland_socket: None,
         };
         assert!(ready.is_shared_configured());
         assert!(ready.is_shared_ready());
@@ -869,12 +884,13 @@ mod tests {
             confirm_command: None,
             expose_dbus_open_uri: true,
         };
+        let wayland = WaylandSocket::resolve(Some(Path::new("/host")), "wayland-0").unwrap();
         let mut cmd = Command::new("podman");
         append_settings_args(
             &mut cmd,
             &settings,
             Path::new("/run/user/1000"),
-            Some(("wayland-0", Path::new("/host/wayland-0"))),
+            Some(&wayland),
             Some(Path::new("/host/pipewire-0")),
             Some(Path::new("/host/dbus.sock")),
         )
@@ -1135,6 +1151,7 @@ mod tests {
                 settings: None,
                 shared: None,
                 lbx_init: lbx_init.map(str::to_string),
+                wayland_socket: None,
             },
             state: ContainerState::Exited,
         };
@@ -1199,5 +1216,70 @@ mod tests {
         assert!(!paths_match(&missing, &file_a));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_settings_args_mounts_absolute_wayland_socket_by_basename() {
+        let settings = LitterboxSettings {
+            version: 2,
+            support_ping: false,
+            support_tuntap: false,
+            packet_forwarding: false,
+            expose_pipewire: false,
+            expose_wayland: true,
+            keep_groups: false,
+            enable_kvm: false,
+            expose_kfd: false,
+            unconfine_seccomp: false,
+            unconfine_landlock: false,
+            shm_size_gb: None,
+            network_mode: NetworkMode::Pasta,
+            custom_podman_args: None,
+            confirm_command: None,
+            expose_dbus_open_uri: false,
+        };
+        let wayland = WaylandSocket::resolve(None, "/tmp/custom/compositor-0").unwrap();
+        let mut cmd = Command::new("podman");
+        append_settings_args(
+            &mut cmd,
+            &settings,
+            Path::new("/run/user/1000"),
+            Some(&wayland),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("--env"),
+                OsStr::new("XDG_SESSION_TYPE=wayland"),
+                OsStr::new("--env"),
+                OsStr::new("WAYLAND_DISPLAY=compositor-0"),
+                OsStr::new("--volume"),
+                OsStr::new("/tmp/custom/compositor-0:/run/user/1000/compositor-0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn container_labels_deserializes_optional_wayland_socket() {
+        let with_label: ContainerLabels = serde_json::from_str(
+            r#"{
+                "work.litterbox.name": "dev",
+                "work.litterbox.wayland_socket": "/run/user/1000/wayland-1"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_label.wayland_socket.as_deref(),
+            Some("/run/user/1000/wayland-1")
+        );
+
+        let without_label: ContainerLabels =
+            serde_json::from_str(r#"{"work.litterbox.name": "dev"}"#).unwrap();
+        assert_eq!(without_label.wayland_socket, None);
     }
 }

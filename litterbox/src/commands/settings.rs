@@ -145,6 +145,7 @@ mod tests {
                 settings: Some(settings.fingerprint()),
                 shared: None,
                 lbx_init: Some("/usr/local/bin/lbx-init".into()),
+                wayland_socket: None,
             },
             state,
         }
