@@ -23,6 +23,7 @@ use crate::{
 const LABEL_NAME: &str = "work.litterbox.name";
 const LABEL_SETTINGS: &str = "work.litterbox.settings";
 const LABEL_SHARED: &str = "work.litterbox.shared";
+const LABEL_LBX_INIT: &str = "work.litterbox.lbx_init";
 
 /// Value of `work.litterbox.shared` when the shared mount has slave propagation enabled.
 const SHARED_MOUNT_READY: &str = "ready";
@@ -80,11 +81,24 @@ pub struct ContainerLabels {
     /// dynamically mounted project directories.
     #[serde(rename = "work.litterbox.shared", default)]
     pub shared: Option<String>,
+
+    /// Host path of the `lbx-init` binary bind-mounted at `/lbx-init`.
+    #[serde(rename = "work.litterbox.lbx_init", default)]
+    pub lbx_init: Option<String>,
 }
 
 impl ContainerLabels {
     pub fn matches_settings(&self, settings: &LitterboxSettings) -> bool {
         self.settings.as_deref() == Some(settings.fingerprint().as_str())
+    }
+
+    /// Returns `Some(true)` if the recorded `lbx-init` label matches `expected`,
+    /// `Some(false)` if it differs, or `None` for legacy containers created
+    /// before this label existed.
+    pub fn matches_lbx_init(&self, expected: &Path) -> Option<bool> {
+        self.lbx_init
+            .as_deref()
+            .map(|recorded| paths_match(Path::new(recorded), expected))
     }
 
     pub fn is_shared_ready(&self) -> bool {
@@ -256,6 +270,83 @@ pub fn get_container(lbx_name: &str) -> Result<Option<Container>> {
     take_unique(containers, "containers", lbx_name)
 }
 
+#[derive(Deserialize, Debug)]
+struct InspectContainer {
+    #[serde(rename = "Mounts", default)]
+    mounts: Vec<InspectMount>,
+}
+
+#[derive(Deserialize, Debug)]
+struct InspectMount {
+    #[serde(rename = "Source", default)]
+    source: String,
+
+    #[serde(rename = "Destination", default)]
+    destination: String,
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn parse_lbx_init_mount_source(json: &str) -> Result<Option<PathBuf>> {
+    let containers: Vec<InspectContainer> = serde_json::from_str(json)?;
+    let source = containers
+        .into_iter()
+        .next()
+        .and_then(|container| {
+            container
+                .mounts
+                .into_iter()
+                .find(|mount| mount.destination == LBX_INIT_PATH && !mount.source.is_empty())
+        })
+        .map(|mount| PathBuf::from(mount.source));
+
+    Ok(source)
+}
+
+fn get_container_lbx_init_mount(container_id: &str) -> Result<Option<PathBuf>> {
+    let mut cmd = Command::new("podman");
+    cmd.args(["inspect", "--format", "json", container_id]);
+    trace_arguments(&cmd);
+    let output = cmd.output().context("Failed to run podman command")?;
+    let stdout = extract_stdout(&output)?;
+    parse_lbx_init_mount_source(stdout)
+}
+
+/// Returns `true` when `container` is configured to bind-mount `expected` at
+/// `/lbx-init`. Uses the container label when present and falls back to
+/// `podman inspect` for legacy containers created without the label.
+pub fn container_matches_lbx_init(container: &Container, expected: &Path) -> Result<bool> {
+    container_matches_lbx_init_with(container, expected, || {
+        get_container_lbx_init_mount(&container.id)
+    })
+}
+
+fn container_matches_lbx_init_with<F>(
+    container: &Container,
+    expected: &Path,
+    inspect_mount: F,
+) -> Result<bool>
+where
+    F: FnOnce() -> Result<Option<PathBuf>>,
+{
+    if let Some(matches) = container.labels.matches_lbx_init(expected) {
+        return Ok(matches);
+    }
+
+    Ok(inspect_mount()?
+        .as_deref()
+        .is_some_and(|mounted| paths_match(mounted, expected)))
+}
+
 pub fn is_container_running(lbx_name: &str) -> Result<bool> {
     Ok(get_container(lbx_name)?.is_some_and(|container| container.is_running()))
 }
@@ -388,6 +479,8 @@ pub fn create_container(
         files::ensure_dbus_sock_placeholder(lbx_name)?;
     }
 
+    let lbx_init = env::lbx_init_binary_path();
+
     let mut cmd = Command::new("podman");
     cmd.arg("create");
 
@@ -411,6 +504,9 @@ pub fn create_container(
         "--label",
         &format!("{LABEL_SETTINGS}={}", settings.fingerprint()),
     ]);
+    if let Some(lbx_init_str) = lbx_init.to_str() {
+        cmd.args(["--label", &format!("{LABEL_LBX_INIT}={lbx_init_str}")]);
+    }
     cmd.args([
         "--label",
         &format!(
@@ -434,12 +530,7 @@ pub fn create_container(
         SESSION_LOCK_PATH,
         Some("ro"),
     );
-    push_volume(
-        &mut cmd,
-        env::lbx_init_binary_path(),
-        LBX_INIT_PATH,
-        Some("ro"),
-    );
+    push_volume(&mut cmd, &lbx_init, LBX_INIT_PATH, Some("ro"));
     push_volume(
         &mut cmd,
         &ssh_sock_path,
@@ -734,6 +825,7 @@ mod tests {
             name: "dev".into(),
             settings: None,
             shared: None,
+            lbx_init: None,
         };
         assert!(!legacy.is_shared_configured());
         assert!(!legacy.is_shared_ready());
@@ -742,6 +834,7 @@ mod tests {
             name: "dev".into(),
             settings: None,
             shared: Some(SHARED_MOUNT_CONFIGURED.into()),
+            lbx_init: None,
         };
         assert!(configured.is_shared_configured());
         assert!(!configured.is_shared_ready());
@@ -750,6 +843,7 @@ mod tests {
             name: "dev".into(),
             settings: None,
             shared: Some(SHARED_MOUNT_READY.into()),
+            lbx_init: None,
         };
         assert!(ready.is_shared_configured());
         assert!(ready.is_shared_ready());
@@ -996,5 +1090,114 @@ mod tests {
         assert_eq!(take_unique::<u32>(vec![], "items", "dev").unwrap(), None);
         assert_eq!(take_unique(vec![7], "items", "dev").unwrap(), Some(7));
         assert!(take_unique(vec![1, 2], "items", "dev").is_err());
+    }
+
+    #[test]
+    fn parse_lbx_init_mount_source_extracts_matching_destination() {
+        let inspect_json = r#"[
+            {
+                "Id": "da5c6f4e7900",
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/home/strom/.local/share/litterbox/homes/agent",
+                        "Destination": "/home/user"
+                    },
+                    {
+                        "Type": "bind",
+                        "Source": "/home/strom/.local/bin/lbx-init",
+                        "Destination": "/lbx-init"
+                    }
+                ]
+            }
+        ]"#;
+
+        assert_eq!(
+            parse_lbx_init_mount_source(inspect_json).unwrap(),
+            Some(PathBuf::from("/home/strom/.local/bin/lbx-init"))
+        );
+        assert_eq!(parse_lbx_init_mount_source("[]").unwrap(), None);
+        assert_eq!(
+            parse_lbx_init_mount_source(r#"[{"Mounts": []}]"#).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn container_matches_lbx_init_uses_label_or_inspect_fallback() {
+        let make_container = |lbx_init: Option<&str>| Container {
+            id: "cid123".into(),
+            image: "img".into(),
+            image_id: "img123".into(),
+            names: vec!["litterbox-dev".into()],
+            labels: ContainerLabels {
+                name: "dev".into(),
+                settings: None,
+                shared: None,
+                lbx_init: lbx_init.map(str::to_string),
+            },
+            state: ContainerState::Exited,
+        };
+
+        let expected = Path::new("/usr/local/bin/lbx-init");
+
+        // Matching label short-circuits without calling inspect.
+        let matching = make_container(Some("/usr/local/bin/lbx-init"));
+        assert!(
+            container_matches_lbx_init_with(&matching, expected, || {
+                panic!("inspect should not be called when label is present")
+            })
+            .unwrap()
+        );
+
+        // Differing label short-circuits without calling inspect.
+        let moved = make_container(Some("/home/strom/.local/bin/lbx-init"));
+        assert!(
+            !container_matches_lbx_init_with(&moved, expected, || {
+                panic!("inspect should not be called when label is present")
+            })
+            .unwrap()
+        );
+
+        // Legacy container without label falls back to inspect.
+        let legacy = make_container(None);
+        assert!(
+            container_matches_lbx_init_with(&legacy, expected, || {
+                Ok(Some(PathBuf::from("/usr/local/bin/lbx-init")))
+            })
+            .unwrap()
+        );
+        assert!(
+            !container_matches_lbx_init_with(&legacy, expected, || {
+                Ok(Some(PathBuf::from("/home/strom/.local/bin/lbx-init")))
+            })
+            .unwrap()
+        );
+        assert!(!container_matches_lbx_init_with(&legacy, expected, || Ok(None)).unwrap());
+    }
+
+    #[test]
+    fn paths_match_handles_symlinks_and_missing_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-podman-paths-match-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let file_a = dir.join("lbx-init-a");
+        let file_b = dir.join("lbx-init-b");
+        let link_to_a = dir.join("lbx-init-link");
+        let missing = dir.join("lbx-init-missing");
+        fs::write(&file_a, b"a").unwrap();
+        fs::write(&file_b, b"b").unwrap();
+        std::os::unix::fs::symlink(&file_a, &link_to_a).unwrap();
+
+        assert!(paths_match(&missing, &missing));
+        assert!(paths_match(&file_a, &link_to_a));
+        assert!(!paths_match(&file_a, &file_b));
+        assert!(!paths_match(&missing, &file_a));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

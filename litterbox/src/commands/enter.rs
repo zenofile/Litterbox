@@ -219,7 +219,7 @@ fn ensure_container(lbx_name: &str) -> Result<Container> {
 /// settings or dynamic mount support need to be updated.
 fn reconcile_container(
     lbx_name: &str,
-    mut container: Container,
+    container: Container,
     requested_mounts: &[mounts::ResolvedMount],
 ) -> Result<Container> {
     let shared_host_dir = mounts::shared_dir(lbx_name)?;
@@ -243,36 +243,76 @@ fn reconcile_container(
     // so that edits to the RON file take effect without having to run
     // `litterbox build` again.
     let settings = LitterboxSettings::load(lbx_name)?;
-    let mut recreated = false;
+    let lbx_init_matches =
+        podman::container_matches_lbx_init(&container, &env::lbx_init_binary_path())?;
 
-    if let Some(settings) = settings.as_ref()
-        && !container.labels.matches_settings(settings)
-    {
-        if container.is_running() {
+    reconcile_container_with(
+        lbx_name,
+        container,
+        settings.as_ref(),
+        needs_shared_setup,
+        lbx_init_matches,
+        |current, settings| podman::recreate_container(lbx_name, current, settings),
+    )
+}
+
+fn reconcile_container_with<F>(
+    lbx_name: &str,
+    container: Container,
+    settings: Option<&LitterboxSettings>,
+    needs_shared_setup: bool,
+    lbx_init_matches: bool,
+    mut recreate: F,
+) -> Result<Container>
+where
+    F: FnMut(&Container, &LitterboxSettings) -> Result<Container>,
+{
+    let settings_changed = settings.is_some_and(|s| !container.labels.matches_settings(s));
+    let lbx_init_changed = !lbx_init_matches;
+
+    if container.is_running() {
+        if settings_changed {
             warn!(
                 "The settings for '{lbx_name}' changed, but the container is running. The new \
                  settings will be applied the next time the container is stopped."
             );
-        } else {
-            info!("Settings for '{lbx_name}' changed; recreating container...");
-            container = podman::recreate_container(lbx_name, &container, settings)?;
-            recreated = true;
-            info!("Container recreated with the new settings.");
         }
+        if lbx_init_changed {
+            warn!(
+                "The lbx-init binary path for '{lbx_name}' changed, but the container is running. \
+                 It will be recreated with the new binary path the next time the container is \
+                 stopped."
+            );
+        }
+        return Ok(container);
     }
 
-    if needs_shared_setup && !recreated {
-        let settings = settings.as_ref().ok_or_else(|| {
-            anyhow!(
-                "Cannot recreate '{lbx_name}' to enable dynamic mounts because its settings file \
-                 is missing. Run `litterbox build {lbx_name}` first."
-            )
-        })?;
-
-        info!("Recreating '{lbx_name}' to enable dynamic mounts...");
-        container = podman::recreate_container(lbx_name, &container, settings)?;
-        info!("Container recreated with dynamic mount support.");
+    let mut reasons = Vec::new();
+    if settings_changed {
+        reasons.push("settings changed");
     }
+    if lbx_init_changed {
+        reasons.push("lbx-init binary path changed");
+    }
+    if needs_shared_setup {
+        reasons.push("dynamic mount support needed");
+    }
+
+    if reasons.is_empty() {
+        return Ok(container);
+    }
+
+    let reason_summary = reasons.join(", ");
+    let settings = settings.ok_or_else(|| {
+        anyhow!(
+            "Cannot recreate '{lbx_name}' ({reason_summary}) because its settings file is \
+             missing. Run `litterbox build {lbx_name}` first."
+        )
+    })?;
+
+    info!("Recreating '{lbx_name}' ({reason_summary})...");
+    let container = recreate(&container, settings)?;
+    info!("Container recreated.");
 
     Ok(container)
 }
@@ -511,5 +551,115 @@ mod tests {
         // Explicit HOME argument is preserved and not overridden
         let vars = resolve_enter_env_vars(&[], &["HOME=/custom/dir".to_string()], true);
         assert_eq!(vars, vec!["HOME=/custom/dir"]);
+    }
+
+    fn test_settings() -> LitterboxSettings {
+        ron::from_str(
+            "(version: 2, support_ping: false, support_tuntap: false, packet_forwarding: false, expose_pipewire: false)",
+        )
+        .unwrap()
+    }
+
+    fn test_container(
+        state: podman::ContainerState,
+        settings: Option<&LitterboxSettings>,
+    ) -> Container {
+        Container {
+            id: "old-id".into(),
+            image: "img".into(),
+            image_id: "img-id".into(),
+            names: vec!["litterbox-agent".into()],
+            labels: podman::ContainerLabels {
+                name: "agent".into(),
+                settings: settings.map(LitterboxSettings::fingerprint),
+                shared: None,
+                lbx_init: None,
+            },
+            state,
+        }
+    }
+
+    #[test]
+    fn reconcile_recreates_stopped_container_when_lbx_init_moved() {
+        let settings = test_settings();
+        let container = test_container(podman::ContainerState::Exited, Some(&settings));
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            false,
+            false,
+            |current, _| {
+                recreate_calls += 1;
+                let mut updated = current.clone();
+                updated.id = "new-id".into();
+                Ok(updated)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 1);
+        assert_eq!(result.id, "new-id");
+    }
+
+    #[test]
+    fn reconcile_recreates_once_when_multiple_reasons_apply() {
+        let settings = test_settings();
+        let container = test_container(podman::ContainerState::Exited, None);
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            true,
+            false,
+            |current, _| {
+                recreate_calls += 1;
+                let mut updated = current.clone();
+                updated.id = "new-id".into();
+                Ok(updated)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 1);
+        assert_eq!(result.id, "new-id");
+    }
+
+    #[test]
+    fn reconcile_skips_recreate_when_running_and_lbx_init_moved() {
+        let settings = test_settings();
+        let container = test_container(podman::ContainerState::Running, Some(&settings));
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            false,
+            false,
+            |current, _| {
+                recreate_calls += 1;
+                Ok(current.clone())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 0);
+        assert_eq!(result.id, "old-id");
+    }
+
+    #[test]
+    fn reconcile_errors_when_lbx_init_moved_and_settings_missing() {
+        let container = test_container(podman::ContainerState::Exited, None);
+        let err = reconcile_container_with("agent", container, None, false, false, |_, _| {
+            panic!("should not recreate without settings")
+        })
+        .unwrap_err();
+
+        assert!(err.to_string().contains("litterbox build agent"));
     }
 }
