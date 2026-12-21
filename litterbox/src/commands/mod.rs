@@ -10,6 +10,7 @@ mod device;
 mod enter;
 mod keys;
 mod list;
+mod settings;
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
@@ -29,6 +30,8 @@ pub enum Command {
     #[clap(visible_alias("ls"))]
     List(#[clap(flatten)] list::Command),
 
+    Settings(#[clap(flatten)] settings::Command),
+
     #[command(subcommand)]
     Keys(keys::Command),
 
@@ -46,6 +49,7 @@ impl Command {
             Command::Define(command) => command.run(),
             Command::Build(command) => command.run(),
             Command::List(command) => command.run(),
+            Command::Settings(command) => command.run(),
             Command::Enter(command) => command.run(),
             Command::Delete(command) => command.run(),
             Command::Keys(command) => command.run(),

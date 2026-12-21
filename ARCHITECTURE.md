@@ -83,6 +83,7 @@ feature entirely, and headless hosts ignore it with a warning. See
 - Litterbox uses Dockerfile templates to build images
 - Images are tagged with `work.litterbox.name` label for discovery
 - Each Litterbox has both an image and a container
+- Containers record `work.litterbox.settings` (settings fingerprint) and `work.litterbox.lbx_init` (host `lbx-init` path); if settings change (via `litterbox settings` or editing `definitions/{name}.ron`) or `lbx-init` moves to another directory, a stopped container is committed and recreated automatically (with `podman inspect` fallback for legacy containers without `work.litterbox.lbx_init`)
 
 **Starting:**
 

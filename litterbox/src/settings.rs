@@ -201,16 +201,19 @@ impl LitterboxSettings {
         format!("{:016x}", hasher.finish())
     }
 
-    fn save_to_file(&self, lbx_name: &str) -> Result<()> {
+    pub fn to_pretty_ron(&self) -> Result<String> {
         use ron::ser::{PrettyConfig, to_string_pretty};
 
+        to_string_pretty(self, PrettyConfig::default()).context("Failed to serialise settings")
+    }
+
+    pub fn save_to_file(&self, lbx_name: &str) -> Result<()> {
         let path = settings_path(lbx_name)?;
-        let contents = to_string_pretty(self, PrettyConfig::default())
-            .context("Failed to serialise settings")?;
+        let contents = self.to_pretty_ron()?;
         write_file(&path, &contents)
     }
 
-    fn prompt(existing: Option<&Self>) -> Result<Self> {
+    pub fn prompt(existing: Option<&Self>) -> Result<Self> {
         let network_mode = NetworkMode::select("Choose the network mode for this Litterbox:")
             .with_starting_cursor(existing.map(|s| s.network_mode as usize).unwrap_or(0))
             .prompt()?;
@@ -255,16 +258,18 @@ impl LitterboxSettings {
             ),
         )?;
 
-        let enable_kvm = prompt_confirm_if_path_exists(
-            Path::new("/dev/kvm"),
+        let enable_kvm = prompt_confirm_if_available(
+            Path::new("/dev/kvm").exists(),
+            existing.is_some_and(|s| s.enable_kvm),
             "/dev/kvm",
             "Do you want to enable KVM support in this Litterbox?",
             existing.is_some_and(|s| s.enable_kvm),
             "This will expose '/dev/kvm' to the Litterbox.",
         )?;
 
-        let expose_kfd = prompt_confirm_if_path_exists(
-            Path::new("/dev/kfd"),
+        let expose_kfd = prompt_confirm_if_available(
+            Path::new("/dev/kfd").exists(),
+            existing.is_some_and(|s| s.expose_kfd),
             "/dev/kfd",
             "Do you want to expose /dev/kfd inside this Litterbox?",
             existing.is_some_and(|s| s.expose_kfd),
@@ -272,52 +277,39 @@ impl LitterboxSettings {
         )?;
 
         let pipewire_path = pipewire_socket_path()?;
-        let expose_pipewire = prompt_confirm_if_path_exists(
-            &pipewire_path,
+        let expose_pipewire = prompt_confirm_if_available(
+            pipewire_path.exists(),
+            existing.is_some_and(|s| s.expose_pipewire),
             "PipeWire socket",
             "Do you want to expose PipeWire inside this Litterbox?",
             existing.is_some_and(|s| s.expose_pipewire),
             "This will allow audio applications to work inside the Litterbox.",
         )?;
 
-        let expose_wayland = match env::wayland_display_opt() {
-            Some(display) => {
-                let wayland_path = wayland_socket_path(&display)?;
-                prompt_confirm_if_path_exists(
-                    &wayland_path,
-                    "Wayland socket",
-                    "Do you want to expose Wayland inside this Litterbox?",
-                    existing.is_none_or(|s| s.expose_wayland),
-                    "This will allow GUI applications to render on the host Wayland compositor.",
-                )?
-            }
-            None => {
-                debug!("WAYLAND_DISPLAY is not set, user not prompted to expose Wayland.");
-                false
-            }
+        let wayland_available = match env::wayland_display_opt() {
+            Some(display) => wayland_socket_path(&display)?.exists(),
+            None => false,
         };
+        let expose_wayland = prompt_confirm_if_available(
+            wayland_available,
+            existing.is_some_and(|s| s.expose_wayland),
+            "Wayland socket",
+            "Do you want to expose Wayland inside this Litterbox?",
+            existing.is_none_or(|s| s.expose_wayland),
+            "This will allow GUI applications to render on the host Wayland compositor.",
+        )?;
 
-        let expose_dbus_open_uri = if cfg!(feature = "dbus-url-opening")
-            && env::has_graphical_display()
-        {
-            let default =
-                existing.map_or_else(env::host_session_bus_available, |s| s.expose_dbus_open_uri);
-            prompt_confirm(
-                "Do you want to allow applications inside this Litterbox to open URLs on the host?",
-                default,
-                Some(
-                    "Exposes a filtered session D-Bus that only allows the desktop OpenURI \
-                     portal to open http/https URLs. Requires dbus-daemon and a host session bus \
-                     (e.g. xdg-desktop-portal) at runtime.",
-                ),
-            )?
-        } else {
-            debug!(
-                "DBus URL opening is unavailable in headless builds/hosts; user not prompted to \
-                 enable it."
-            );
-            false
-        };
+        let dbus_available = cfg!(feature = "dbus-url-opening") && env::has_graphical_display();
+        let expose_dbus_open_uri = prompt_confirm_if_available(
+            dbus_available,
+            existing.is_some_and(|s| s.expose_dbus_open_uri),
+            "DBus URL opening",
+            "Do you want to allow applications inside this Litterbox to open URLs on the host?",
+            existing.map_or_else(env::host_session_bus_available, |s| s.expose_dbus_open_uri),
+            "Exposes a filtered session D-Bus that only allows the desktop OpenURI portal to open \
+             http/https URLs. Requires dbus-daemon and a host session bus (e.g. \
+             xdg-desktop-portal) at runtime.",
+        )?;
 
         let shm_size_default = existing.and_then(|s| s.shm_size_gb);
         let shm_size_input = Text::new("Shared memory size in GB (leave empty for default):")
@@ -401,17 +393,22 @@ fn prompt_confirm(message: &str, default: bool, help: Option<&str>) -> Result<bo
     Ok(prompt.prompt()?)
 }
 
-fn prompt_confirm_if_path_exists(
-    path: &Path,
+fn should_prompt_host_feature(available: bool, existing_enabled: bool) -> bool {
+    available || existing_enabled
+}
+
+fn prompt_confirm_if_available(
+    available: bool,
+    existing_enabled: bool,
     label: &str,
     message: &str,
     default: bool,
     help: &str,
 ) -> Result<bool> {
-    if path.exists() {
+    if should_prompt_host_feature(available, existing_enabled) {
         prompt_confirm(message, default, Some(help))
     } else {
-        debug!("{label} not found on host system, user not prompted to expose it.");
+        debug!("{label} not available on host system, user not prompted to expose it.");
         Ok(false)
     }
 }
@@ -528,5 +525,17 @@ mod tests {
         );
 
         assert_eq!(base.fingerprint(), configured.fingerprint());
+    }
+
+    #[test]
+    fn host_feature_prompt_preserves_existing_enabled_when_unavailable() {
+        // Fresh container on headless host: do not prompt.
+        assert!(!should_prompt_host_feature(false, false));
+        // Available on host: always prompt.
+        assert!(should_prompt_host_feature(true, false));
+        assert!(should_prompt_host_feature(true, true));
+        // Previously enabled on an existing Litterbox, even if currently unavailable (e.g. over SSH):
+        // still prompt with default true so it is never silently reset to false.
+        assert!(should_prompt_host_feature(false, true));
     }
 }
