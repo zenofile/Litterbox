@@ -114,6 +114,10 @@ impl ContainerLabels {
     pub fn is_shared_configured(&self) -> bool {
         self.shared.is_some()
     }
+
+    pub fn wayland_socket_path(&self) -> Option<&Path> {
+        self.wayland_socket.as_deref().map(Path::new)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -296,14 +300,6 @@ struct InspectMount {
     destination: String,
 }
 
-/// Container bind-mount state needed to detect host-side drift (moved
-/// `lbx-init` binary or changed Wayland socket).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ContainerRuntimeMounts {
-    pub lbx_init_matches: bool,
-    pub wayland_socket: Option<PathBuf>,
-}
-
 fn paths_match(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
@@ -322,45 +318,6 @@ fn extract_lbx_init_mount_source(mounts: &[InspectMount]) -> Option<PathBuf> {
         .map(|mount| PathBuf::from(&mount.source))
 }
 
-/// Identify a legacy container's bind-mounted Wayland socket from its
-/// `podman inspect` mounts when `work.litterbox.wayland_socket` is absent.
-fn extract_wayland_mount_source(
-    mounts: &[InspectMount],
-    container_rt_dir: &Path,
-) -> Option<PathBuf> {
-    let candidates: Vec<(&str, &str)> = mounts
-        .iter()
-        .filter(|mount| !mount.source.is_empty())
-        .filter_map(|mount| {
-            let dest = Path::new(&mount.destination);
-            if dest.parent() != Some(container_rt_dir) {
-                return None;
-            }
-            let name = dest.file_name()?.to_str()?;
-            if wayland::is_reserved_name(name) {
-                return None;
-            }
-            Some((name, mount.source.as_str()))
-        })
-        .collect();
-
-    match candidates.as_slice() {
-        [(_, source)] => Some(PathBuf::from(source)),
-        many if many.len() > 1 => {
-            let wayland_named: Vec<&str> = many
-                .iter()
-                .filter(|(name, _)| name.starts_with("wayland-"))
-                .map(|(_, source)| *source)
-                .collect();
-            match wayland_named.as_slice() {
-                [source] => Some(PathBuf::from(source)),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 fn inspect_container_mounts(container_id: &str) -> Result<Vec<InspectMount>> {
     let containers: Vec<InspectContainer> =
         podman_json(&["inspect", "--format", "json", container_id])?;
@@ -371,67 +328,31 @@ fn inspect_container_mounts(container_id: &str) -> Result<Vec<InspectMount>> {
         .unwrap_or_default())
 }
 
-/// Inspect a container's `lbx-init` and (when `check_wayland` is true) Wayland
-/// socket bind mounts. Uses container labels when present and falls back to at
-/// most one `podman inspect` call for legacy containers missing those labels.
-pub fn inspect_runtime_mounts(
-    container: &Container,
-    expected_lbx_init: &Path,
-    check_wayland: bool,
-) -> Result<ContainerRuntimeMounts> {
-    let rt_dir = container_runtime_dir();
-    inspect_runtime_mounts_with(container, expected_lbx_init, check_wayland, &rt_dir, || {
+/// Returns `true` when the container's `/lbx-init` bind mount points at
+/// `expected_lbx_init`. Uses the `work.litterbox.lbx_init` label when present
+/// and falls back to `podman inspect` for legacy containers missing that label.
+pub fn lbx_init_mount_matches(container: &Container, expected_lbx_init: &Path) -> Result<bool> {
+    lbx_init_mount_matches_with(container, expected_lbx_init, || {
         inspect_container_mounts(&container.id)
     })
 }
 
-fn inspect_runtime_mounts_with<F>(
+fn lbx_init_mount_matches_with<F>(
     container: &Container,
     expected_lbx_init: &Path,
-    check_wayland: bool,
-    container_rt_dir: &Path,
     inspect_mounts: F,
-) -> Result<ContainerRuntimeMounts>
+) -> Result<bool>
 where
     F: FnOnce() -> Result<Vec<InspectMount>>,
 {
-    let lbx_init_from_label = container.labels.matches_lbx_init(expected_lbx_init);
-    let wayland_from_label = container
-        .labels
-        .wayland_socket
+    if let Some(matches) = container.labels.matches_lbx_init(expected_lbx_init) {
+        return Ok(matches);
+    }
+
+    let mounts = inspect_mounts()?;
+    Ok(extract_lbx_init_mount_source(&mounts)
         .as_deref()
-        .map(PathBuf::from);
-
-    let need_wayland_inspect = check_wayland && wayland_from_label.is_none();
-    let inspected = if lbx_init_from_label.is_none() || need_wayland_inspect {
-        Some(inspect_mounts()?)
-    } else {
-        None
-    };
-
-    let lbx_init_matches = match lbx_init_from_label {
-        Some(matches) => matches,
-        None => inspected
-            .as_deref()
-            .and_then(extract_lbx_init_mount_source)
-            .as_deref()
-            .is_some_and(|mounted| paths_match(mounted, expected_lbx_init)),
-    };
-
-    let wayland_socket = if !check_wayland {
-        None
-    } else if wayland_from_label.is_some() {
-        wayland_from_label
-    } else {
-        inspected
-            .as_deref()
-            .and_then(|mounts| extract_wayland_mount_source(mounts, container_rt_dir))
-    };
-
-    Ok(ContainerRuntimeMounts {
-        lbx_init_matches,
-        wayland_socket,
-    })
+        .is_some_and(|mounted| paths_match(mounted, expected_lbx_init)))
 }
 
 pub fn is_container_running(lbx_name: &str) -> Result<bool> {
@@ -1417,7 +1338,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_mounts_finds_lbx_init_and_legacy_wayland_socket() {
+    fn extract_lbx_init_mount_source_finds_mounted_binary() {
         let inspect_json = r#"[
             {
                 "Id": "da5c6f4e7900",
@@ -1431,26 +1352,6 @@ mod tests {
                         "Type": "bind",
                         "Source": "/home/strom/.local/bin/lbx-init",
                         "Destination": "/lbx-init"
-                    },
-                    {
-                        "Type": "bind",
-                        "Source": "/run/user/1000/litterbox/ssh/agent.sock",
-                        "Destination": "/run/user/1000/ssh-agent.sock"
-                    },
-                    {
-                        "Type": "bind",
-                        "Source": "/run/user/1000/pipewire-0",
-                        "Destination": "/run/user/1000/pipewire-0"
-                    },
-                    {
-                        "Type": "bind",
-                        "Source": "/run/user/1000/litterbox/dbus/agent.sock",
-                        "Destination": "/run/user/1000/bus"
-                    },
-                    {
-                        "Type": "bind",
-                        "Source": "/run/user/1000/wayland-0",
-                        "Destination": "/run/user/1000/wayland-0"
                     }
                 ]
             }
@@ -1463,52 +1364,12 @@ mod tests {
             extract_lbx_init_mount_source(mounts),
             Some(PathBuf::from("/home/strom/.local/bin/lbx-init"))
         );
-        assert_eq!(
-            extract_wayland_mount_source(mounts, Path::new("/run/user/1000")),
-            Some(PathBuf::from("/run/user/1000/wayland-0"))
-        );
         assert_eq!(extract_lbx_init_mount_source(&[]), None);
-        assert_eq!(
-            extract_wayland_mount_source(&[], Path::new("/run/user/1000")),
-            None
-        );
-
-        // Disambiguates custom runtime mounts by `wayland-` prefix, and returns
-        // None if multiple non-wayland custom mounts are present.
-        let with_custom = vec![
-            InspectMount {
-                source: "/tmp/extra".into(),
-                destination: "/run/user/1000/extra.sock".into(),
-            },
-            InspectMount {
-                source: "/run/user/1000/wayland-1".into(),
-                destination: "/run/user/1000/wayland-1".into(),
-            },
-        ];
-        assert_eq!(
-            extract_wayland_mount_source(&with_custom, Path::new("/run/user/1000")),
-            Some(PathBuf::from("/run/user/1000/wayland-1"))
-        );
-
-        let ambiguous = vec![
-            InspectMount {
-                source: "/tmp/a".into(),
-                destination: "/run/user/1000/a.sock".into(),
-            },
-            InspectMount {
-                source: "/tmp/b".into(),
-                destination: "/run/user/1000/b.sock".into(),
-            },
-        ];
-        assert_eq!(
-            extract_wayland_mount_source(&ambiguous, Path::new("/run/user/1000")),
-            None
-        );
     }
 
     #[test]
-    fn inspect_runtime_mounts_uses_labels_or_single_inspect_fallback() {
-        let make_container = |lbx_init: Option<&str>, wayland_socket: Option<&str>| Container {
+    fn lbx_init_mount_matches_uses_label_or_inspect_fallback() {
+        let make_container = |lbx_init: Option<&str>| Container {
             id: "cid123".into(),
             image: "img".into(),
             image_id: "img123".into(),
@@ -1518,72 +1379,55 @@ mod tests {
                 settings: None,
                 shared: None,
                 lbx_init: lbx_init.map(str::to_string),
-                wayland_socket: wayland_socket.map(str::to_string),
+                wayland_socket: None,
             },
             state: ContainerState::Exited,
         };
 
         let expected = Path::new("/usr/local/bin/lbx-init");
-        let rt_dir = Path::new("/run/user/1000");
 
-        // Both labels present: zero inspect calls.
-        let labeled = make_container(
-            Some("/usr/local/bin/lbx-init"),
-            Some("/run/user/1000/wayland-0"),
-        );
-        let mounts = inspect_runtime_mounts_with(&labeled, expected, true, rt_dir, || {
-            panic!("inspect should not be called when labels are present")
-        })
-        .unwrap();
-        assert!(mounts.lbx_init_matches);
-        assert_eq!(
-            mounts.wayland_socket,
-            Some(PathBuf::from("/run/user/1000/wayland-0"))
+        // Label present and matching: zero inspect calls.
+        let matching = make_container(Some("/usr/local/bin/lbx-init"));
+        assert!(
+            lbx_init_mount_matches_with(&matching, expected, || {
+                panic!("inspect should not be called when lbx-init label is present")
+            })
+            .unwrap()
         );
 
-        // Headless (`check_wayland = false`): skips inspect when lbx_init label exists.
-        let headless = make_container(Some("/home/strom/.local/bin/lbx-init"), None);
-        let mounts = inspect_runtime_mounts_with(&headless, expected, false, rt_dir, || {
-            panic!("inspect should not be called for headless container with lbx-init label")
-        })
-        .unwrap();
-        assert!(!mounts.lbx_init_matches);
-        assert_eq!(mounts.wayland_socket, None);
+        // Label present and different: zero inspect calls.
+        let moved = make_container(Some("/home/strom/.local/bin/lbx-init"));
+        assert!(
+            !lbx_init_mount_matches_with(&moved, expected, || {
+                panic!("inspect should not be called when lbx-init label is present")
+            })
+            .unwrap()
+        );
 
-        // Legacy container without either label: resolves both from a single inspect call.
-        let legacy = make_container(None, None);
+        // Legacy container without label: falls back to inspect.
+        let legacy = make_container(None);
         let mut inspect_calls = 0;
-        let mounts = inspect_runtime_mounts_with(&legacy, expected, true, rt_dir, || {
-            inspect_calls += 1;
-            Ok(vec![
-                InspectMount {
+        assert!(
+            lbx_init_mount_matches_with(&legacy, expected, || {
+                inspect_calls += 1;
+                Ok(vec![InspectMount {
                     source: "/usr/local/bin/lbx-init".into(),
                     destination: "/lbx-init".into(),
-                },
-                InspectMount {
-                    source: "/run/user/1000/wayland-0".into(),
-                    destination: "/run/user/1000/wayland-0".into(),
-                },
-            ])
-        })
-        .unwrap();
-        assert_eq!(inspect_calls, 1);
-        assert!(mounts.lbx_init_matches);
-        assert_eq!(
-            mounts.wayland_socket,
-            Some(PathBuf::from("/run/user/1000/wayland-0"))
+                }])
+            })
+            .unwrap()
         );
+        assert_eq!(inspect_calls, 1);
 
-        // Legacy container with moved lbx-init and no Wayland mount.
-        let mounts = inspect_runtime_mounts_with(&legacy, expected, true, rt_dir, || {
-            Ok(vec![InspectMount {
-                source: "/home/strom/.local/bin/lbx-init".into(),
-                destination: "/lbx-init".into(),
-            }])
-        })
-        .unwrap();
-        assert!(!mounts.lbx_init_matches);
-        assert_eq!(mounts.wayland_socket, None);
+        assert!(
+            !lbx_init_mount_matches_with(&legacy, expected, || {
+                Ok(vec![InspectMount {
+                    source: "/home/strom/.local/bin/lbx-init".into(),
+                    destination: "/lbx-init".into(),
+                }])
+            })
+            .unwrap()
+        );
     }
 
     #[test]

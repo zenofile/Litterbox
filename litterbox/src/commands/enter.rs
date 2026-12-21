@@ -223,6 +223,18 @@ struct ReconcileChecks {
     wayland_env_error: Option<String>,
 }
 
+/// Returns `true` when Wayland socket reconciliation applies to `container`.
+///
+/// Saved settings are authoritative when present; if the settings file is
+/// missing, only containers that already carry a `work.litterbox.wayland_socket`
+/// label are checked.
+fn should_check_wayland(settings: Option<&LitterboxSettings>, container: &Container) -> bool {
+    match settings {
+        Some(settings) => settings.expose_wayland,
+        None => container.labels.wayland_socket.is_some(),
+    }
+}
+
 /// Ensure host mount propagation and recreate a stopped container if its saved
 /// settings, `lbx-init` binary path, Wayland socket, or dynamic mount support
 /// need to be updated.
@@ -250,38 +262,37 @@ fn reconcile_container(
     // so that edits to the RON file take effect without having to run
     // `litterbox build` again.
     let settings = LitterboxSettings::load(lbx_name)?;
-    let wayland_enabled = settings.as_ref().is_none_or(|s| s.expose_wayland);
-    let runtime_mounts =
-        podman::inspect_runtime_mounts(&container, &env::lbx_init_binary_path(), wayland_enabled)?;
+    let lbx_init_matches =
+        podman::lbx_init_mount_matches(&container, &env::lbx_init_binary_path())?;
 
-    let (wayland_action, wayland_env_error) = if !wayland_enabled {
-        (wayland::Action::Nothing, None)
-    } else {
-        let (current_wayland, env_err) = match wayland::WaylandSocket::from_env() {
-            Ok(socket) => (socket.map(|s| s.host_path), None),
-            Err(err) => {
-                let message = format!("{err:#}");
-                warn!("Ignoring invalid WAYLAND_DISPLAY in current session: {message}");
-                (None, Some(message))
-            }
+    let (wayland_action, wayland_env_error) =
+        if !should_check_wayland(settings.as_ref(), &container) {
+            (wayland::Action::Nothing, None)
+        } else {
+            let (current_wayland, env_err) = match wayland::WaylandSocket::from_env() {
+                Ok(socket) => (socket.map(|s| s.host_path), None),
+                Err(err) => {
+                    let message = format!("{err:#}");
+                    warn!("Ignoring invalid WAYLAND_DISPLAY in current session: {message}");
+                    (None, Some(message))
+                }
+            };
+            let action = wayland::decide(
+                container.labels.wayland_socket_path(),
+                current_wayland.as_deref(),
+                container.is_running(),
+                wayland::is_unix_socket,
+            );
+            (action, env_err)
         };
-        let action = wayland::decide(
-            runtime_mounts.wayland_socket.as_deref(),
-            current_wayland.as_deref(),
-            container.is_running(),
-            wayland::is_unix_socket,
-        );
-        (action, env_err)
-    };
 
-    let recorded_wayland = runtime_mounts.wayland_socket.as_deref();
     reconcile_container_with(
         lbx_name,
         container,
         settings.as_ref(),
         ReconcileChecks {
             needs_shared_setup,
-            lbx_init_matches: runtime_mounts.lbx_init_matches,
+            lbx_init_matches,
             wayland_action,
             wayland_env_error,
         },
@@ -291,7 +302,12 @@ fn reconcile_container(
             if needs_shared_setup {
                 mounts::ensure_propagation(&shared_host_dir)?;
             }
-            podman::recreate_container(lbx_name, current, settings, recorded_wayland)
+            podman::recreate_container(
+                lbx_name,
+                current,
+                settings,
+                current.labels.wayland_socket_path(),
+            )
         },
     )
 }
@@ -308,10 +324,10 @@ where
 {
     let settings_changed = settings.is_some_and(|s| !container.labels.matches_settings(s));
     let lbx_init_changed = !checks.lbx_init_matches;
-    let wayland_action = if settings.is_some_and(|s| !s.expose_wayland) {
-        wayland::Action::Nothing
-    } else {
+    let wayland_action = if should_check_wayland(settings, &container) {
         checks.wayland_action
+    } else {
+        wayland::Action::Nothing
     };
 
     if container.is_running() {
@@ -366,7 +382,11 @@ where
         reasons.push("dynamic mount support needed");
     }
     if matches!(wayland_action, wayland::Action::Recreate) {
-        reasons.push("Wayland socket changed");
+        reasons.push(if container.labels.wayland_socket.is_some() {
+            "Wayland socket changed"
+        } else {
+            "Wayland socket not recorded"
+        });
     }
 
     if reasons.is_empty() {
@@ -871,6 +891,40 @@ mod tests {
 
         assert_eq!(recreate_calls, 1);
         assert_eq!(result.id, "headless-id");
+    }
+
+    #[test]
+    fn should_check_wayland_handles_settings_and_missing_label() {
+        let mut wayland_on = test_settings();
+        wayland_on.expose_wayland = true;
+        let mut wayland_off = test_settings();
+        wayland_off.expose_wayland = false;
+
+        let unlabeled = test_container(podman::ContainerState::Exited, Some(&wayland_on));
+        let mut labeled = test_container(podman::ContainerState::Exited, Some(&wayland_on));
+        labeled.labels.wayland_socket = Some("/run/user/1000/wayland-0".into());
+
+        assert!(should_check_wayland(Some(&wayland_on), &unlabeled));
+        assert!(should_check_wayland(Some(&wayland_on), &labeled));
+        assert!(!should_check_wayland(Some(&wayland_off), &unlabeled));
+        assert!(!should_check_wayland(Some(&wayland_off), &labeled));
+        assert!(!should_check_wayland(None, &unlabeled));
+        assert!(should_check_wayland(None, &labeled));
+    }
+
+    #[test]
+    fn reconcile_ignores_wayland_when_settings_and_label_both_missing() {
+        let container = test_container(podman::ContainerState::Exited, None);
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            None,
+            checks(false, true, wayland::Action::Recreate),
+            |_, _| panic!("should not recreate without settings or Wayland label"),
+        )
+        .unwrap();
+
+        assert_eq!(result.id, "old-id");
     }
 
     #[test]

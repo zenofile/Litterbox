@@ -6,7 +6,7 @@ use log::{info, warn};
 
 use crate::{
     env, files, mounts,
-    podman::{self, Container, ContainerRuntimeMounts},
+    podman::{self, Container},
     settings::LitterboxSettings,
     wayland,
 };
@@ -94,13 +94,7 @@ impl Command {
                 is_available: wayland::is_unix_socket,
                 has_usable: podman::has_usable_wayland_socket,
             },
-            |container| {
-                podman::inspect_runtime_mounts(
-                    container,
-                    &expected_lbx_init,
-                    updated.expose_wayland,
-                )
-            },
+            |container| podman::lbx_init_mount_matches(container, &expected_lbx_init),
             |container, settings, recorded_wayland| {
                 podman::recreate_container(lbx_name, container, settings, recorded_wayland)?;
                 Ok(())
@@ -117,11 +111,11 @@ fn apply_updated_settings_with<I, R>(
     updated: &LitterboxSettings,
     container: Option<&Container>,
     wayland_env: WaylandEnv<'_>,
-    inspect_mounts: I,
+    inspect_lbx_init: I,
     recreate: R,
 ) -> Result<ApplyOutcome>
 where
-    I: FnOnce(&Container) -> Result<ContainerRuntimeMounts>,
+    I: FnOnce(&Container) -> Result<bool>,
     R: FnOnce(&Container, &LitterboxSettings, Option<&Path>) -> Result<()>,
 {
     let Some(container) = container else {
@@ -129,11 +123,12 @@ where
         return Ok(ApplyOutcome::SavedWithoutContainer);
     };
 
-    let runtime_mounts = inspect_mounts(container)?;
+    let lbx_init_matches = inspect_lbx_init(container)?;
+    let recorded_wayland = container.labels.wayland_socket_path();
     let wayland_changed = updated.expose_wayland
         && matches!(
             wayland::decide(
-                runtime_mounts.wayland_socket.as_deref(),
+                recorded_wayland,
                 wayland_env.current,
                 container.is_running(),
                 wayland_env.is_available,
@@ -141,9 +136,8 @@ where
             wayland::Action::Recreate | wayland::Action::WarnRunning
         );
 
-    let needs_recreate = !container.labels.matches_settings(updated)
-        || !runtime_mounts.lbx_init_matches
-        || wayland_changed;
+    let needs_recreate =
+        !container.labels.matches_settings(updated) || !lbx_init_matches || wayland_changed;
 
     if !needs_recreate {
         if container.is_running()
@@ -168,8 +162,7 @@ where
         return Ok(ApplyOutcome::DeferredWhileRunning);
     }
 
-    if updated.expose_wayland && !(wayland_env.has_usable)(runtime_mounts.wayland_socket.as_deref())
-    {
+    if updated.expose_wayland && !(wayland_env.has_usable)(recorded_wayland) {
         warn!(
             "Settings saved for '{lbx_name}', but no active Wayland socket is available in this \
              session. The container will be recreated with the new settings the next time you \
@@ -179,7 +172,7 @@ where
     }
 
     info!("Settings saved for '{lbx_name}'; recreating container...");
-    recreate(container, updated, runtime_mounts.wayland_socket.as_deref())?;
+    recreate(container, updated, recorded_wayland)?;
     info!("Container recreated with the new settings.");
     Ok(ApplyOutcome::Recreated)
 }
@@ -189,7 +182,6 @@ mod tests {
     use super::*;
     use crate::commands::parse_args_for_test;
     use crate::podman::{ContainerLabels, ContainerState};
-    use std::path::PathBuf;
 
     fn test_settings(support_ping: bool) -> LitterboxSettings {
         ron::from_str(&format!(
@@ -212,13 +204,6 @@ mod tests {
                 wayland_socket: None,
             },
             state,
-        }
-    }
-
-    fn ok_mounts(lbx_init_matches: bool, wayland_socket: Option<&str>) -> ContainerRuntimeMounts {
-        ContainerRuntimeMounts {
-            lbx_init_matches,
-            wayland_socket: wayland_socket.map(PathBuf::from),
         }
     }
 
@@ -271,7 +256,7 @@ mod tests {
             &updated,
             Some(&container),
             no_wayland(),
-            |_| Ok(ok_mounts(true, None)),
+            |_| Ok(true),
             |_, settings, _| {
                 recreated = true;
                 assert!(settings.support_ping);
@@ -296,7 +281,7 @@ mod tests {
             &settings,
             Some(&container),
             no_wayland(),
-            |_| Ok(ok_mounts(false, None)),
+            |_| Ok(false),
             |_, _, _| {
                 recreated = true;
                 Ok(())
@@ -320,7 +305,7 @@ mod tests {
             &updated,
             Some(&container),
             no_wayland(),
-            |_| Ok(ok_mounts(true, None)),
+            |_| Ok(true),
             |_, _, _| panic!("should not recreate a running container"),
         )
         .unwrap();
@@ -341,7 +326,7 @@ mod tests {
             &updated,
             Some(&container),
             no_wayland(),
-            |_| Ok(ok_mounts(true, None)),
+            |_| Ok(true),
             |_, _, _| panic!("confirm_command change should not trigger container recreation"),
         )
         .unwrap();
@@ -355,7 +340,8 @@ mod tests {
         existing.expose_wayland = true;
         let mut updated = existing.clone();
         updated.support_ping = true;
-        let container = test_container(ContainerState::Exited, &existing);
+        let mut container = test_container(ContainerState::Exited, &existing);
+        container.labels.wayland_socket = Some("/run/user/1000/wayland-0".into());
 
         let outcome = apply_updated_settings_with(
             "agent",
@@ -363,7 +349,7 @@ mod tests {
             &updated,
             Some(&container),
             no_wayland(),
-            |_| Ok(ok_mounts(true, Some("/run/user/1000/wayland-0"))),
+            |_| Ok(true),
             |_, _, _| panic!("should defer recreation when Wayland socket is unavailable"),
         )
         .unwrap();
@@ -373,6 +359,37 @@ mod tests {
 
     #[test]
     fn apply_recreates_stopped_container_when_wayland_socket_changed() {
+        let mut settings = test_settings(false);
+        settings.expose_wayland = true;
+        let mut container = test_container(ContainerState::Exited, &settings);
+        container.labels.wayland_socket = Some("/run/user/1000/wayland-0".into());
+        let mut recreated = false;
+
+        let outcome = apply_updated_settings_with(
+            "agent",
+            Some(&settings),
+            &settings,
+            Some(&container),
+            WaylandEnv {
+                current: Some(Path::new("/run/user/1000/wayland-1")),
+                is_available: |p| p == Path::new("/run/user/1000/wayland-1"),
+                has_usable: |_| true,
+            },
+            |_| Ok(true),
+            |_, _, recorded| {
+                recreated = true;
+                assert_eq!(recorded, Some(Path::new("/run/user/1000/wayland-0")));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(recreated);
+        assert_eq!(outcome, ApplyOutcome::Recreated);
+    }
+
+    #[test]
+    fn apply_recreates_stopped_container_when_wayland_label_missing_in_session() {
         let mut settings = test_settings(false);
         settings.expose_wayland = true;
         let container = test_container(ContainerState::Exited, &settings);
@@ -388,10 +405,10 @@ mod tests {
                 is_available: |p| p == Path::new("/run/user/1000/wayland-1"),
                 has_usable: |_| true,
             },
-            |_| Ok(ok_mounts(true, Some("/run/user/1000/wayland-0"))),
+            |_| Ok(true),
             |_, _, recorded| {
                 recreated = true;
-                assert_eq!(recorded, Some(Path::new("/run/user/1000/wayland-0")));
+                assert_eq!(recorded, None);
                 Ok(())
             },
         )
@@ -399,6 +416,21 @@ mod tests {
 
         assert!(recreated);
         assert_eq!(outcome, ApplyOutcome::Recreated);
+
+        // Over SSH (no session socket) with unchanged settings and missing label:
+        // leave container untouched.
+        let outcome = apply_updated_settings_with(
+            "agent",
+            Some(&settings),
+            &settings,
+            Some(&container),
+            no_wayland(),
+            |_| Ok(true),
+            |_, _, _| panic!("should not recreate without Wayland session"),
+        )
+        .unwrap();
+
+        assert_eq!(outcome, ApplyOutcome::UnchangedContainer);
     }
 
     #[test]
@@ -415,7 +447,7 @@ mod tests {
             &updated,
             Some(&container),
             no_wayland(),
-            |_| Ok(ok_mounts(true, None)),
+            |_| Ok(true),
             |_, settings, _| {
                 recreated = true;
                 assert!(!settings.expose_wayland);

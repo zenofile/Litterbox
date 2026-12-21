@@ -18,7 +18,7 @@ const RESERVED_NAMES: &[&str] = &["ssh-agent.sock", "pipewire-0", "bus"];
 
 /// Returns `true` if `name` is reserved for another Litterbox runtime socket
 /// inside `$XDG_RUNTIME_DIR`.
-pub fn is_reserved_name(name: &str) -> bool {
+fn is_reserved_name(name: &str) -> bool {
     RESERVED_NAMES.contains(&name)
 }
 
@@ -162,42 +162,47 @@ pub enum Action {
     MissingSocket(PathBuf),
 }
 
-/// Decide how to handle an existing container's recorded Wayland socket.
+/// Decide how to handle a Wayland-enabled container's recorded Wayland socket.
 ///
-/// Containers without a recorded Wayland socket (such as headless containers)
-/// return [`Action::Nothing`].
+/// Callers should only invoke this when Wayland applies to the container (for
+/// example, when `expose_wayland` is enabled). If `work.litterbox.wayland_socket`
+/// is missing (`recorded == None`), a stopped container is recreated once a
+/// live Wayland socket is available in the current session, and left as-is
+/// otherwise (such as over SSH or while running).
 pub fn decide(
     recorded: Option<&Path>,
     current: Option<&Path>,
     running: bool,
     is_available: impl Fn(&Path) -> bool,
 ) -> Action {
-    let Some(recorded) = recorded else {
-        return Action::Nothing;
-    };
-
     if running {
-        return match current {
-            Some(current) if current != recorded => Action::WarnRunning,
+        return match (recorded, current) {
+            (Some(recorded), Some(current)) if current != recorded => Action::WarnRunning,
             _ => Action::Nothing,
         };
     }
 
-    match current {
-        Some(current) if current != recorded => {
+    match (recorded, current) {
+        (Some(recorded), Some(current)) if current == recorded => {
+            check_socket(recorded, is_available)
+        }
+        (Some(recorded), None) => check_socket(recorded, is_available),
+        (_, Some(current)) => {
             if is_available(current) {
                 Action::Recreate
             } else {
                 Action::MissingSocket(current.to_owned())
             }
         }
-        _ => {
-            if is_available(recorded) {
-                Action::Nothing
-            } else {
-                Action::MissingSocket(recorded.to_owned())
-            }
-        }
+        (None, None) => Action::Nothing,
+    }
+}
+
+fn check_socket(path: &Path, is_available: impl Fn(&Path) -> bool) -> Action {
+    if is_available(path) {
+        Action::Nothing
+    } else {
+        Action::MissingSocket(path.to_owned())
     }
 }
 
@@ -368,14 +373,26 @@ mod tests {
     }
 
     #[test]
-    fn decide_does_nothing_without_recorded_socket() {
-        for running in [false, true] {
-            assert_eq!(
-                decide(None, Some(p(NEW)), running, |_| false),
-                Action::Nothing
-            );
-            assert_eq!(decide(None, None, running, |_| false), Action::Nothing);
-        }
+    fn decide_recreates_stopped_container_when_label_missing_and_session_socket_exists() {
+        assert_eq!(
+            decide(None, Some(p(NEW)), false, |path| path == p(NEW)),
+            Action::Recreate
+        );
+    }
+
+    #[test]
+    fn decide_reports_missing_socket_when_label_missing_and_session_socket_dead() {
+        assert_eq!(
+            decide(None, Some(p(NEW)), false, |_| false),
+            Action::MissingSocket(PathBuf::from(NEW))
+        );
+    }
+
+    #[test]
+    fn decide_does_nothing_when_label_missing_without_session_or_while_running() {
+        assert_eq!(decide(None, None, false, |_| false), Action::Nothing);
+        assert_eq!(decide(None, Some(p(NEW)), true, |_| true), Action::Nothing);
+        assert_eq!(decide(None, None, true, |_| false), Action::Nothing);
     }
 
     #[test]
