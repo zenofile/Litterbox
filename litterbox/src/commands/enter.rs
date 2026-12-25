@@ -155,7 +155,7 @@ impl Command {
             Vec::new()
         };
 
-        if shared_configured || !requested_mounts.is_empty() {
+        if shared_configured {
             allow_paths.insert(0, PathBuf::from(mounts::CONTAINER_SHARED_DIR));
         }
 
@@ -243,13 +243,15 @@ fn reconcile_container(
     container: Container,
     requested_mounts: &[mounts::ResolvedMount],
 ) -> Result<Container> {
-    let shared_host_dir = mounts::shared_dir(lbx_name)?;
-    let propagation_ready =
-        !requested_mounts.is_empty() && mounts::propagation_ready(&shared_host_dir)?;
-    let needs_shared_setup =
-        !requested_mounts.is_empty() && (!container.labels.is_shared_ready() || !propagation_ready);
+    let shared_setup = if requested_mounts.is_empty() {
+        None
+    } else {
+        let shared = mounts::shared_dir(lbx_name)?;
+        (!container.labels.is_shared_ready() || !mounts::propagation_ready(&shared)?)
+            .then_some(shared)
+    };
 
-    if needs_shared_setup {
+    if shared_setup.is_some() {
         ensure!(
             !container.is_running(),
             "This Litterbox does not currently have working dynamic mount support. Exit all \
@@ -291,7 +293,7 @@ fn reconcile_container(
         container,
         settings.as_ref(),
         ReconcileChecks {
-            needs_shared_setup,
+            needs_shared_setup: shared_setup.is_some(),
             lbx_init_matches,
             wayland_action,
             wayland_env_error,
@@ -299,8 +301,8 @@ fn reconcile_container(
         |current, settings| {
             // Defer `sudo mount --make-rshared` until we know recreation will
             // proceed so missing sockets or settings fail fast without prompting.
-            if needs_shared_setup {
-                mounts::ensure_propagation(&shared_host_dir)?;
+            if let Some(shared) = shared_setup.as_deref() {
+                mounts::ensure_propagation(shared)?;
             }
             podman::recreate_container(
                 lbx_name,

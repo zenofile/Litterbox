@@ -16,7 +16,7 @@ pub struct Command {
 impl Command {
     pub fn run(self) -> Result<()> {
         let lbx_name = &self.name;
-        let container = podman::get_container(lbx_name)?
+        let _ = podman::get_container(lbx_name)?
             .ok_or_else(|| anyhow!("No container found for {lbx_name}"))?;
 
         if !confirm_deletion(
@@ -27,23 +27,25 @@ impl Command {
             return Ok(());
         }
 
+        // Keep the lock file in place: another `enter` may already be waiting on it.
+        let mount_lock = mounts::lock(lbx_name)?;
+        let container = podman::get_container(lbx_name)?
+            .ok_or_else(|| anyhow!("No container found for {lbx_name}"))?;
         podman::remove_container(&container.id)?;
-
-        let image =
-            podman::get_image(lbx_name)?.ok_or_else(|| anyhow!("No image found for {lbx_name}"))?;
-        podman::remove_image(&image.id)?;
 
         // The container is gone, so the project mounts can be removed. This is
         // best-effort: failing to clean up the host mounts must not prevent the
         // rest of the deletion from succeeding.
-        let cleanup = mounts::lock(lbx_name).and_then(|_lock| mounts::cleanup_all(lbx_name));
-        if let Err(cause) = cleanup {
+        if let Err(cause) =
+            files::mounts_dir_path(lbx_name).and_then(|path| mounts::cleanup_all(&path))
+        {
             warn!("Failed to clean up dynamic project mounts: {cause:#}");
         }
 
-        if let Ok(path) = files::mount_lock_path(lbx_name) {
-            let _ = files::remove_file_if_exists(&path);
-        }
+        let image =
+            podman::get_image(lbx_name)?.ok_or_else(|| anyhow!("No image found for {lbx_name}"))?;
+        podman::remove_image(&image.id)?;
+        drop(mount_lock);
 
         let home_path = files::lbx_home_path(lbx_name)?;
         if home_path.exists() {
