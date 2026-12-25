@@ -61,6 +61,10 @@ pub fn keyfile_path() -> Result<PathBuf> {
     data_path("keys.ron")
 }
 
+pub fn keyfile_lock_path() -> Result<PathBuf> {
+    data_path("keys.ron.lock")
+}
+
 pub fn lbx_home_path(lbx_name: &str) -> Result<PathBuf> {
     let lbx_name = validate_lbx_name(lbx_name)?;
     data_path(&format!("homes/{lbx_name}"))
@@ -124,6 +128,12 @@ pub fn ensure_dbus_sock_placeholder(lbx_name: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.is_dir()
+    {
+        fs::remove_dir(&path)
+            .with_context(|| format!("Failed to remove stale D-Bus placeholder dir {path:?}"))?;
+    }
     ensure_file_exists(&path)
 }
 
@@ -175,6 +185,24 @@ pub fn daemon_log_file(lbx_name: &str) -> Result<File> {
 
 pub fn is_pid_alive(pid: Pid) -> bool {
     kill(pid, None).is_ok()
+}
+
+/// Remove `path` if it exists (file, socket, symlink, or empty directory).
+/// Returns `Ok(true)` if an entry was removed, or `Ok(false)` if missing.
+#[cfg(feature = "dbus-url-opening")]
+fn remove_entry_if_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => {
+            fs::remove_dir(path)?;
+            Ok(true)
+        }
+        Ok(_) => {
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        Err(cause) if cause.kind() == ErrorKind::NotFound => Ok(false),
+        Err(cause) => Err(cause.into()),
+    }
 }
 
 /// Remove `path` if it exists. Returns `Ok(true)` if the file was removed, or
@@ -331,28 +359,70 @@ pub fn ensure_parent_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn write_file(path: &Path, contents: &str) -> Result<()> {
+static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+fn write_file_atomic(path: &Path, contents: &str, mode: Option<u32>) -> Result<()> {
     ensure_parent_dir(path)?;
-    fs::write(path, contents)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+
+    let (tmp_path, mut file) = loop {
+        let seq = NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        if let Some(m) = mode {
+            opts.mode(m);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to create temporary file {candidate:?}"));
+            }
+        }
+    };
+
+    let write_result = (|| -> Result<()> {
+        if let Some(m) = mode {
+            file.set_permissions(fs::Permissions::from_mode(m))
+                .with_context(|| format!("Failed to set permissions on {tmp_path:?}"))?;
+        }
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("Failed to write {tmp_path:?}"))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync {tmp_path:?}"))?;
+        Ok(())
+    })();
+
+    drop(file);
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("Failed to atomically replace {path:?} with {tmp_path:?}"));
+    }
+
     Ok(())
 }
 
-/// Write sensitive data (such as key files or exported private keys) with
-/// owner-only `0600` permissions.
+pub fn write_file(path: &Path, contents: &str) -> Result<()> {
+    write_file_atomic(path, contents, None)
+}
+
+/// Atomically write sensitive data (such as key files or exported private keys)
+/// with owner-only `0600` permissions.
 pub fn write_private_file(path: &Path, contents: &str) -> Result<()> {
-    ensure_parent_dir(path)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("Failed to open private file {path:?}"))?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("Failed to set permissions on {path:?}"))?;
-    file.write_all(contents.as_bytes())
-        .with_context(|| format!("Failed to write private file {path:?}"))?;
-    Ok(())
+    write_file_atomic(path, contents, Some(0o600))
 }
 
 pub fn read_file(path: &Path) -> Result<String> {
@@ -407,9 +477,8 @@ impl DbusSockFile {
             ensure_private_dir(parent)?;
         }
 
-        if fs::exists(&path)? {
-            log::debug!("Deleting old D-Bus proxy socket: {path:#?}");
-            fs::remove_file(&path)?;
+        if remove_entry_if_exists(&path)? {
+            log::debug!("Deleted old D-Bus proxy socket: {path:#?}");
         }
 
         Ok(Self { path })
@@ -764,14 +833,40 @@ mod tests {
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read_to_string(&path).unwrap(), "secret-1");
 
-        // Loosen permissions and verify write_private_file tightens them again.
+        // Loosen permissions and verify write_private_file tightens them again
+        // via atomic rename without leaving temp files behind.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         write_private_file(&path, "secret-2").unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(fs::read_to_string(&path).unwrap(), "secret-2");
+        let entries: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dbus_sock_placeholder_recovers_from_empty_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-dbus-placeholder-dir-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = EnvGuard::set(&[("XDG_RUNTIME_DIR", Some(dir.to_str().unwrap()))]);
+
+        let sock_path = dbus_sock_path("dev").unwrap();
+        fs::create_dir_all(&sock_path).unwrap();
+        assert!(sock_path.is_dir());
+
+        ensure_dbus_sock_placeholder("dev").unwrap();
+        assert!(sock_path.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

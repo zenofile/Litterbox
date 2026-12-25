@@ -1,4 +1,5 @@
 use clap::Subcommand;
+use std::process::ExitCode;
 
 mod build;
 #[cfg(feature = "gui")]
@@ -44,19 +45,46 @@ pub enum Command {
 }
 
 impl Command {
-    pub fn run(self) -> anyhow::Result<()> {
+    pub fn run(self) -> anyhow::Result<ExitCode> {
         match self {
-            Command::Define(command) => command.run(),
-            Command::Build(command) => command.run(),
-            Command::List(command) => command.run(),
-            Command::Settings(command) => command.run(),
+            Command::Define(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Build(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::List(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Settings(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
             Command::Enter(command) => command.run(),
-            Command::Delete(command) => command.run(),
-            Command::Keys(command) => command.run(),
-            Command::Device(command) => command.run(),
+            Command::Delete(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Keys(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Device(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
             #[cfg(feature = "gui")]
-            Command::Confirm(command) => command.run(),
-            Command::Daemon(command) => command.run(),
+            Command::Confirm(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Command::Daemon(command) => {
+                command.run()?;
+                Ok(ExitCode::SUCCESS)
+            }
         }
     }
 }

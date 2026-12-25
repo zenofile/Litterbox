@@ -1,8 +1,9 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use landlock::{
-    ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, path_beneath_rules,
+    ABI, Access, AccessFs, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetStatus,
+    path_beneath_rules,
 };
-use log::{debug, error};
+use log::{debug, warn};
 use shared::entrypoint::{LBX_INIT_PATH, SESSION_LOCK_PATH};
 use std::path::PathBuf;
 
@@ -48,9 +49,18 @@ pub fn apply_landlock(allowed_mounts: &[PathBuf]) -> Result<()> {
         .add_rules(path_beneath_rules([SESSION_LOCK_PATH], AccessFs::ReadFile))?
         .add_rules(path_beneath_rules(allowed_mounts, access_all))?;
 
-    match ruleset.restrict_self() {
-        Ok(status) => debug!("Landlock sandbox applied: {status:?}"),
-        Err(cause) => error!("Failed to apply Landlock sandbox: {cause:?}"),
+    let status = ruleset
+        .restrict_self()
+        .context("Failed to apply Landlock sandbox")?;
+    match status.ruleset {
+        RulesetStatus::FullyEnforced | RulesetStatus::PartiallyEnforced => {
+            debug!("Landlock sandbox applied: {status:?}");
+        }
+        RulesetStatus::NotEnforced => {
+            warn!(
+                "Landlock is not supported by this kernel; continuing without Landlock confinement"
+            );
+        }
     }
 
     Ok(())

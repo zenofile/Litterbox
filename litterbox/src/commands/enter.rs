@@ -13,6 +13,11 @@ use log::{debug, info, warn};
 use nix::unistd::Pid;
 use shared::entrypoint::{CONTAINER_ROOT_HOME, CommonEntrypointOptions};
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+const STOPPING_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const STOPPING_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Enter an existing Litterbox
 #[derive(Args, Debug)]
@@ -22,12 +27,12 @@ pub struct Command {
 
     /// Make STDIN available to the contained process. Defaults to "true" if
     /// COMMAND is not supplied
-    #[arg(long, short, default_value_t = false, action = clap::ArgAction::Set)]
-    interactive: bool,
+    #[arg(long, short, action = clap::ArgAction::Set)]
+    interactive: Option<bool>,
 
     /// Allocate a pseudo-TTY. Defaults to "true" if COMMAND is not supplied
-    #[arg(long, short, default_value_t = false, action = clap::ArgAction::Set)]
-    tty: bool,
+    #[arg(long, short, action = clap::ArgAction::Set)]
+    tty: Option<bool>,
 
     /// Working directory inside the container
     #[arg(long, short)]
@@ -96,7 +101,7 @@ impl Drop for SessionGuard<'_> {
 }
 
 impl Command {
-    pub fn run(self) -> Result<()> {
+    pub fn run(self) -> Result<ExitCode> {
         let requested_mounts = mounts::resolve(&self.mount)?;
 
         // Serialise container reconciliation, session registration, daemon
@@ -119,16 +124,22 @@ impl Command {
 
         session_lock.cleanup_dead_pids()?;
 
-        let other_sessions = session_lock.has_active_sessions()?;
-        let container_running = podman::is_container_running(&self.name)?;
+        // Register our session PID before inspecting container running state.
+        // If `lbx-init wait` is shutting down, it holds a shared flock on the
+        // session lockfile until PID 1 exits, so taking the exclusive lock here
+        // waits for shutdown to finish before we decide whether to start it.
+        let session_guard = SessionGuard::register(&session_lock, my_pid)?;
+        let container_running = wait_for_stable_container_running(&self.name)?;
+        let other_sessions = session_lock
+            .read_pids()?
+            .into_iter()
+            .any(|pid| pid != my_pid);
 
         // A stopped container gets a clean mount set. While the container is
         // running, mounts are shared by all of its sessions and are kept.
         if !container_running && !other_sessions {
             mounts::cleanup_stale(&self.name)?;
         }
-
-        let session_guard = SessionGuard::register(&session_lock, my_pid)?;
 
         if !daemon::is_running(&self.name)? {
             if container_running {
@@ -172,7 +183,7 @@ impl Command {
         let env_vars = resolve_enter_env_vars(&self.env_preset, &self.env, self.opts.root);
         let additional_flags = parse_additional_flags(&self.additional_flags)?;
 
-        utils::block_on(podman::exec_entrypoint(
+        let exit_code = utils::block_on(podman::exec_entrypoint(
             &container_id,
             ExecOptions {
                 interactive: self.interactive,
@@ -187,7 +198,23 @@ impl Command {
 
         session_guard.finish()?;
 
-        Ok(())
+        Ok(exit_code)
+    }
+}
+
+/// Inspect the container's state after session registration, waiting briefly if
+/// Podman is still transitioning the container out of `stopping`.
+fn wait_for_stable_container_running(lbx_name: &str) -> Result<bool> {
+    let deadline = Instant::now() + STOPPING_WAIT_TIMEOUT;
+    loop {
+        let state = podman::get_container(lbx_name)?.map(|c| c.state);
+        match state {
+            Some(podman::ContainerState::Stopping) if Instant::now() < deadline => {
+                std::thread::sleep(STOPPING_POLL_INTERVAL);
+            }
+            Some(podman::ContainerState::Running) => return Ok(true),
+            _ => return Ok(false),
+        }
     }
 }
 
@@ -464,16 +491,16 @@ mod tests {
     #[test]
     fn tty_and_interactive_accept_boolean_values() {
         let default_cmd = parse(&["enter", "dev"]);
-        assert!(!default_cmd.interactive);
-        assert!(!default_cmd.tty);
+        assert_eq!(default_cmd.interactive, None);
+        assert_eq!(default_cmd.tty, None);
 
         let explicit = parse(&["enter", "dev", "-i", "true", "--tty", "true"]);
-        assert!(explicit.interactive);
-        assert!(explicit.tty);
+        assert_eq!(explicit.interactive, Some(true));
+        assert_eq!(explicit.tty, Some(true));
 
         let explicit_false = parse(&["enter", "dev", "--interactive=false", "-t", "false"]);
-        assert!(!explicit_false.interactive);
-        assert!(!explicit_false.tty);
+        assert_eq!(explicit_false.interactive, Some(false));
+        assert_eq!(explicit_false.tty, Some(false));
     }
 
     #[test]

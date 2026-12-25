@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, ensure};
 use clap::Args;
 use inquire::Confirm;
 use log::{info, warn};
@@ -16,8 +16,9 @@ pub struct Command {
 impl Command {
     pub fn run(self) -> Result<()> {
         let lbx_name = &self.name;
-        let _ = podman::get_container(lbx_name)?
+        let container = podman::get_container(lbx_name)?
             .ok_or_else(|| anyhow!("No container found for {lbx_name}"))?;
+        ensure_container_stopped(&container, lbx_name)?;
 
         if !confirm_deletion(
             "Are you sure you want to delete this Litterbox?",
@@ -31,6 +32,7 @@ impl Command {
         let mount_lock = mounts::lock(lbx_name)?;
         let container = podman::get_container(lbx_name)?
             .ok_or_else(|| anyhow!("No container found for {lbx_name}"))?;
+        ensure_container_stopped(&container, lbx_name)?;
         podman::remove_container(&container.id)?;
 
         // The container is gone, so the project mounts can be removed. This is
@@ -82,10 +84,68 @@ impl Command {
     }
 }
 
+fn ensure_container_stopped(container: &podman::Container, lbx_name: &str) -> Result<()> {
+    ensure!(
+        !matches!(
+            container.state,
+            podman::ContainerState::Running
+                | podman::ContainerState::Paused
+                | podman::ContainerState::Stopping
+        ),
+        "Litterbox '{lbx_name}' is currently running. Exit all of its sessions before deleting it."
+    );
+    Ok(())
+}
+
 fn confirm_deletion(message: &str, help: &str) -> bool {
     Confirm::new(message)
         .with_default(false)
         .with_help_message(help)
         .prompt()
         .is_ok_and(|confirmed| confirmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_container(state: podman::ContainerState) -> podman::Container {
+        podman::Container {
+            id: "cid123".into(),
+            image: "img".into(),
+            image_id: "img123".into(),
+            names: vec!["lbx-dev".into()],
+            labels: podman::ContainerLabels {
+                name: "dev".into(),
+                settings: None,
+                shared: None,
+                lbx_init: None,
+                wayland_socket: None,
+            },
+            state,
+        }
+    }
+
+    #[test]
+    fn ensure_container_stopped_rejects_active_states() {
+        for active in [
+            podman::ContainerState::Running,
+            podman::ContainerState::Paused,
+            podman::ContainerState::Stopping,
+        ] {
+            let err = ensure_container_stopped(&test_container(active), "dev").unwrap_err();
+            assert!(
+                err.to_string().contains("Exit all of its sessions"),
+                "unexpected error: {err}"
+            );
+        }
+
+        for inactive in [
+            podman::ContainerState::Exited,
+            podman::ContainerState::Stopped,
+            podman::ContainerState::Created,
+        ] {
+            ensure_container_stopped(&test_container(inactive), "dev").unwrap();
+        }
+    }
 }

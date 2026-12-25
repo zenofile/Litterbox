@@ -233,7 +233,7 @@ async fn run_inner(
     let agent_server = agent::start_ssh_agent(lbx_name, &agent_keys, confirmer).await?;
 
     let dbus_proxy = if settings.as_ref().is_some_and(|s| s.expose_dbus_open_uri) {
-        if settings
+        let started = if settings
             .as_ref()
             .is_some_and(LitterboxSettings::dbus_url_opening_enabled)
         {
@@ -251,7 +251,18 @@ async fn run_inner(
                 "D-Bus URL opening is enabled for '{lbx_name}' but is unavailable in headless builds/hosts; ignoring it."
             );
             None
+        };
+
+        // Ensure a placeholder file exists at the bind-mount source path so
+        // `podman start` still succeeds and fails closed when the proxy is
+        // disabled (e.g. headless host/build) or failed to start.
+        if started.is_none()
+            && let Err(err) = files::ensure_dbus_sock_placeholder(lbx_name)
+        {
+            log::warn!("Failed to ensure D-Bus placeholder socket for '{lbx_name}': {err:#}");
         }
+
+        started
     } else {
         None
     };
@@ -418,6 +429,55 @@ mod tests {
         let err = ready.wait_for_child(&mut child, &log_path).unwrap_err();
         assert!(err.to_string().contains("exited before becoming ready"));
         assert!(err.to_string().contains(&log_path.display().to_string()));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn run_inner_keeps_dbus_placeholder_when_proxy_disabled_or_unavailable() {
+        use crate::env::test_env::EnvGuard;
+        use crate::utils::block_on;
+
+        let dir = test_dir("dbus-placeholder");
+        let config_dir = dir.join("config");
+        let data_dir = dir.join("data");
+        let runtime_dir = dir.join("runtime");
+        fs::create_dir_all(&config_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&runtime_dir).unwrap();
+
+        let _env = EnvGuard::set(&[
+            ("XDG_CONFIG_HOME", Some(config_dir.to_str().unwrap())),
+            ("XDG_DATA_HOME", Some(data_dir.to_str().unwrap())),
+            ("XDG_RUNTIME_DIR", Some(runtime_dir.to_str().unwrap())),
+            ("WAYLAND_DISPLAY", None),
+            ("DISPLAY", None),
+        ]);
+
+        let settings: LitterboxSettings = ron::from_str(
+            "(version: 2, support_ping: false, support_tuntap: false, packet_forwarding: false, expose_pipewire: false, expose_wayland: false, expose_dbus_open_uri: true)",
+        )
+        .unwrap();
+        settings.save_to_file("dev").unwrap();
+
+        let lock_path = files::daemon_lock_path("dev").unwrap();
+        let sock_path = files::dbus_sock_path("dev").unwrap();
+        assert!(!sock_path.exists());
+
+        block_on(async {
+            let (daemon_lock, agent_server, dbus_proxy) =
+                run_inner("dev", "", &lock_path).await.unwrap();
+            assert!(daemon_lock.is_some());
+            assert!(agent_server.is_some());
+            assert!(dbus_proxy.is_none());
+            assert!(
+                sock_path.is_file(),
+                "placeholder bind-mount source must exist when proxy is unavailable"
+            );
+
+            agent_server.unwrap().shutdown().await;
+            drop(daemon_lock);
+        });
 
         fs::remove_dir_all(&dir).unwrap();
     }

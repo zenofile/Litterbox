@@ -1,5 +1,6 @@
 use clap::Parser;
 use std::path::Path;
+use std::process::ExitCode;
 
 mod commands;
 mod files;
@@ -22,7 +23,7 @@ fn is_su_invocation(arg0: &str) -> bool {
     utils::SU_BINARIES.contains(&bin_name)
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
     let arg0 = std::env::args().next();
 
     if let Some(arg0) = arg0.as_deref()
@@ -32,12 +33,18 @@ fn main() -> anyhow::Result<()> {
             "{arg0:?} is not supported inside this session. Use 'litterbox enter --root NAME' to enter as root."
         );
 
-        std::process::exit(1);
+        return ExitCode::from(1);
     }
 
     let args = Args::parse();
     shared::logging::init();
-    commands::run(args.command)
+    match commands::run(args.command) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 #[cfg(test)]

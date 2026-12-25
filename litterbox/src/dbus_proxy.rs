@@ -252,43 +252,77 @@ mod imp {
             let (host_signals, host_path) = if host_handle.as_str() == predicted_host_path {
                 (predicted_signals, predicted_host_path)
             } else {
-                let proxy = Proxy::new(host_conn, PORTAL_DEST, host_handle.as_str(), REQUEST_IFACE)
-                    .await
-                    .map_err(map_host_error)?;
-                let signals = proxy
-                    .receive_signal("Response")
-                    .await
-                    .map_err(map_host_error)?;
-                (signals, host_handle.as_str().to_owned())
+                let host_path = host_handle.as_str().to_owned();
+                let proxy =
+                    match Proxy::new(host_conn, PORTAL_DEST, host_path.as_str(), REQUEST_IFACE)
+                        .await
+                    {
+                        Ok(proxy) => proxy,
+                        Err(err) => {
+                            close_host_request(host_conn, &host_path).await;
+                            return Err(map_host_error(err));
+                        }
+                    };
+                let signals = match proxy.receive_signal("Response").await {
+                    Ok(signals) => signals,
+                    Err(err) => {
+                        close_host_request(host_conn, &host_path).await;
+                        return Err(map_host_error(err));
+                    }
+                };
+                (signals, host_path)
             };
 
-            let local_obj_path = OwnedObjectPath::try_from(local_path.clone()).map_err(|err| {
-                fdo::Error::Failed(format!("Invalid local portal request path: {err}"))
-            })?;
+            let local_obj_path = match OwnedObjectPath::try_from(local_path.clone()) {
+                Ok(path) => path,
+                Err(err) => {
+                    close_host_request(host_conn, &host_path).await;
+                    return Err(fdo::Error::Failed(format!(
+                        "Invalid local portal request path: {err}"
+                    )));
+                }
+            };
             let cancel = Arc::new(tokio::sync::Notify::new());
             let request_iface = RequestIface {
                 host_conn: Some(host_conn.clone()),
-                host_path,
+                host_path: host_path.clone(),
                 local_path: local_path.clone(),
                 cancel: cancel.clone(),
             };
 
-            if !object_server
-                .at(local_path.as_str(), request_iface)
-                .await
-                .map_err(|err| fdo::Error::Failed(format!("Failed to register request: {err}")))?
-            {
-                return Err(fdo::Error::Failed(
-                    "Portal request path is already in use".into(),
-                ));
+            match object_server.at(local_path.as_str(), request_iface).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    close_host_request(host_conn, &host_path).await;
+                    return Err(fdo::Error::Failed(
+                        "Portal request path is already in use".into(),
+                    ));
+                }
+                Err(err) => {
+                    close_host_request(host_conn, &host_path).await;
+                    return Err(fdo::Error::Failed(format!(
+                        "Failed to register request: {err}"
+                    )));
+                }
             }
 
             let (notifier, listener) = ResponseDispatchNotifier::new(local_obj_path);
             let private_conn = conn.clone();
+            let host_conn = host_conn.clone();
             let sender = sender.as_str().to_owned();
             tokio::spawn(async move {
                 listener.await;
-                forward_response(private_conn, local_path, sender, host_signals, cancel).await;
+                forward_response(
+                    private_conn,
+                    host_conn,
+                    local_path,
+                    host_path,
+                    sender,
+                    host_signals,
+                    cancel,
+                    REQUEST_TTL,
+                )
+                .await;
             });
 
             info!(
@@ -307,6 +341,21 @@ mod imp {
         }
     }
 
+    async fn close_host_request(host_conn: &Connection, host_path: &str) {
+        if let Err(err) = host_conn
+            .call_method(
+                Some(PORTAL_DEST),
+                host_path,
+                Some(REQUEST_IFACE),
+                "Close",
+                &(),
+            )
+            .await
+        {
+            debug!("Host portal Request.Close failed for {host_path}: {err}");
+        }
+    }
+
     struct RequestIface {
         host_conn: Option<Connection>,
         host_path: String,
@@ -317,18 +366,8 @@ mod imp {
     #[zbus::interface(name = "org.freedesktop.portal.Request")]
     impl RequestIface {
         async fn close(&self, #[zbus(connection)] conn: &Connection) -> fdo::Result<()> {
-            if let Some(host_conn) = &self.host_conn
-                && let Err(err) = host_conn
-                    .call_method(
-                        Some(PORTAL_DEST),
-                        self.host_path.as_str(),
-                        Some(REQUEST_IFACE),
-                        "Close",
-                        &(),
-                    )
-                    .await
-            {
-                debug!("Host portal Request.Close failed: {err}");
+            if let Some(host_conn) = &self.host_conn {
+                close_host_request(host_conn, self.host_path.as_str()).await;
             }
 
             self.cancel.notify_one();
@@ -351,12 +390,24 @@ mod imp {
         ) -> zbus::Result<()>;
     }
 
+    enum ForwardOutcome {
+        Cancelled,
+        ClientDisconnected,
+        TimedOut,
+        StreamEnded,
+        Delivered(zbus::Message),
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn forward_response(
         conn: Connection,
+        host_conn: Connection,
         local_path: String,
+        host_path: String,
         sender: String,
         mut host_signals: SignalStream<'static>,
         cancel: Arc<tokio::sync::Notify>,
+        request_ttl: std::time::Duration,
     ) {
         let mut owner_changes = match zbus::fdo::DBusProxy::new(&conn).await {
             Ok(dbus) => dbus
@@ -383,38 +434,52 @@ mod imp {
             }
         };
 
-        let delivered = tokio::select! {
-            _ = cancel.notified() => None,
+        let outcome = tokio::select! {
+            _ = cancel.notified() => ForwardOutcome::Cancelled,
             _ = owner_gone => {
-                debug!("Portal request client {sender} disconnected; cleaning up request");
-                None
+                debug!("Portal request client {sender} disconnected; closing host request");
+                ForwardOutcome::ClientDisconnected
             }
-            result = tokio::time::timeout(REQUEST_TTL, host_signals.next()) => {
+            result = tokio::time::timeout(request_ttl, host_signals.next()) => {
                 match result {
-                    Ok(Some(msg)) => Some(msg),
-                    Ok(None) => None,
+                    Ok(Some(msg)) => ForwardOutcome::Delivered(msg),
+                    Ok(None) => ForwardOutcome::StreamEnded,
                     Err(_) => {
-                        debug!("Timed out waiting for host portal response");
-                        None
+                        debug!("Timed out waiting for host portal response; closing host request");
+                        ForwardOutcome::TimedOut
                     }
                 }
             }
         };
 
-        if let Some(msg) = delivered {
-            let (response, results): (u32, HashMap<String, OwnedValue>) =
-                match msg.body().deserialize() {
-                    Ok(body) => body,
-                    Err(err) => {
-                        warn!("Failed to decode host portal response: {err}");
-                        (2, HashMap::new())
-                    }
-                };
+        match outcome {
+            ForwardOutcome::Delivered(msg) => {
+                let (response, results): (u32, HashMap<String, OwnedValue>) =
+                    match msg.body().deserialize() {
+                        Ok(body) => body,
+                        Err(err) => {
+                            warn!("Failed to decode host portal response: {err}");
+                            (2, HashMap::new())
+                        }
+                    };
 
-            if let Ok(emitter) = SignalEmitter::new(&conn, local_path.as_str())
-                && let Err(err) = RequestIface::response(&emitter, response, results).await
-            {
-                warn!("Failed to relay portal response: {err}");
+                if let Ok(emitter) = SignalEmitter::new(&conn, local_path.as_str())
+                    && let Err(err) = RequestIface::response(&emitter, response, results).await
+                {
+                    warn!("Failed to relay portal response: {err}");
+                }
+            }
+            ForwardOutcome::ClientDisconnected => {
+                close_host_request(&host_conn, &host_path).await;
+            }
+            ForwardOutcome::TimedOut | ForwardOutcome::StreamEnded => {
+                close_host_request(&host_conn, &host_path).await;
+                if let Ok(emitter) = SignalEmitter::new(&conn, local_path.as_str()) {
+                    let _ = RequestIface::response(&emitter, 2, HashMap::new()).await;
+                }
+            }
+            ForwardOutcome::Cancelled => {
+                // `RequestIface::close` already forwarded `Close` to the host.
             }
         }
 
@@ -640,6 +705,8 @@ mod imp {
         #[derive(Clone)]
         struct StubPortal {
             calls: Arc<std::sync::Mutex<Vec<RecordedOpenUriCall>>>,
+            closed: Arc<std::sync::Mutex<Vec<String>>>,
+            auto_respond: bool,
         }
 
         #[zbus::interface(name = "org.freedesktop.portal.OpenURI")]
@@ -671,30 +738,54 @@ mod imp {
                 let path = request_path(sender.as_str(), &token);
                 assert!(
                     server
-                        .at(path.as_str(), StubRequest)
+                        .at(
+                            path.as_str(),
+                            StubRequest {
+                                path: path.clone(),
+                                closed: self.closed.clone(),
+                            },
+                        )
                         .await
                         .map_err(|err| fdo::Error::Failed(err.to_string()))?
                 );
                 let obj_path = OwnedObjectPath::try_from(path.clone()).unwrap();
+                if self.auto_respond {
+                    let conn = conn.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                        if let Ok(emitter) = SignalEmitter::new(&conn, path.as_str()) {
+                            let _ = StubRequest::response(&emitter, 0, HashMap::new()).await;
+                        }
+                        let _ = conn
+                            .object_server()
+                            .remove::<StubRequest, _>(path.as_str())
+                            .await;
+                    });
+                }
+                Ok(obj_path)
+            }
+        }
+
+        struct StubRequest {
+            path: String,
+            closed: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[zbus::interface(name = "org.freedesktop.portal.Request")]
+        impl StubRequest {
+            async fn close(&self, #[zbus(connection)] conn: &Connection) -> fdo::Result<()> {
+                self.closed.lock().unwrap().push(self.path.clone());
                 let conn = conn.clone();
+                let path = self.path.clone();
                 tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                    if let Ok(emitter) = SignalEmitter::new(&conn, path.as_str()) {
-                        let _ = StubRequest::response(&emitter, 0, HashMap::new()).await;
-                    }
                     let _ = conn
                         .object_server()
                         .remove::<StubRequest, _>(path.as_str())
                         .await;
                 });
-                Ok(obj_path)
+                Ok(())
             }
-        }
 
-        struct StubRequest;
-
-        #[zbus::interface(name = "org.freedesktop.portal.Request")]
-        impl StubRequest {
             #[zbus(signal)]
             async fn response(
                 emitter: &SignalEmitter<'_>,
@@ -759,10 +850,13 @@ mod imp {
             block_on(async {
                 let mut host_bus = spawn_bus(&host_sock).await;
                 let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
                 let _stub_conn = connect_service(
                     &host_address,
                     StubPortal {
                         calls: calls.clone(),
+                        closed: closed.clone(),
+                        auto_respond: true,
                     },
                 )
                 .await;
@@ -856,6 +950,97 @@ mod imp {
                     !private_sock.exists(),
                     "proxy socket should be removed on shutdown"
                 );
+                let _ = host_bus.kill().await;
+                let _ = host_bus.wait().await;
+            });
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn proxy_closes_host_request_on_duplicate_token_and_client_disconnect() {
+            use crate::env::test_env::EnvGuard;
+            use crate::utils::block_on;
+
+            let dir = std::env::temp_dir().join(format!(
+                "litterbox-dbus-proxy-close-test-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let host_sock = dir.join("host-bus.sock");
+            let host_address = format!("unix:path={}", host_sock.display());
+            let _env_guard = EnvGuard::set(&[
+                ("XDG_RUNTIME_DIR", Some(dir.to_str().unwrap())),
+                ("DBUS_SESSION_BUS_ADDRESS", Some(host_address.as_str())),
+            ]);
+
+            block_on(async {
+                let mut host_bus = spawn_bus(&host_sock).await;
+                let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let closed = Arc::new(std::sync::Mutex::new(Vec::new()));
+                let _stub_conn = connect_service(
+                    &host_address,
+                    StubPortal {
+                        calls: calls.clone(),
+                        closed: closed.clone(),
+                        auto_respond: false,
+                    },
+                )
+                .await;
+
+                let proxy = DbusProxy::start("dev").await.expect("proxy should start");
+                let private_sock = files::dbus_sock_path("dev").unwrap();
+                let private_address = format!("unix:path={}", private_sock.display());
+                let client = zbus::connection::Builder::address(private_address.as_str())
+                    .unwrap()
+                    .build()
+                    .await
+                    .expect("client should connect to private bus");
+
+                let portal = Proxy::new(&client, PORTAL_DEST, PORTAL_PATH, OPENURI_IFACE)
+                    .await
+                    .unwrap();
+
+                let mut options: HashMap<String, OwnedValue> = HashMap::new();
+                options.insert("handle_token".into(), string_value("dup_tok"));
+                let _handle: OwnedObjectPath = portal
+                    .call("OpenURI", &("", "https://example.com/1", options.clone()))
+                    .await
+                    .unwrap();
+
+                // Second call reusing the same active handle_token fails local
+                // registration and must close the newly opened host request.
+                let dup: zbus::Result<OwnedObjectPath> = portal
+                    .call("OpenURI", &("", "https://example.com/2", options))
+                    .await;
+                assert!(dup.is_err());
+
+                // Wait briefly for the duplicate close to arrive.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                while closed.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert_eq!(
+                    closed.lock().unwrap().len(),
+                    1,
+                    "duplicate local registration failure must close host request"
+                );
+
+                // Disconnecting the client must close the first pending host request too.
+                drop(portal);
+                drop(client);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                while closed.lock().unwrap().len() < 2 && tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert_eq!(
+                    closed.lock().unwrap().len(),
+                    2,
+                    "client disconnect must close abandoned host request"
+                );
+
+                proxy.shutdown().await;
                 let _ = host_bus.kill().await;
                 let _ = host_bus.wait().await;
             });

@@ -1,15 +1,58 @@
 use anyhow::{Context, Result, anyhow, bail};
 use argon2::Argon2;
 use inquire::{Confirm, MultiSelect, Password};
+use nix::errno::Errno;
+use nix::fcntl::{Flock, FlockArg};
 use russh::keys::{
     Algorithm, EcdsaCurve, PrivateKey, decode_secret_key,
     pkcs8::{decode_pkcs8, encode_pkcs8_encrypted},
     ssh_key::LineEnding,
 };
 use serde::{Deserialize, Serialize};
-use std::{io::Read, path::Path};
+use std::{
+    fmt,
+    fs::{File, OpenOptions},
+    io::Read,
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
 
 use crate::{agent::AgentKey, files};
+
+struct KeyfileLock(#[allow(dead_code)] Flock<File>);
+
+impl fmt::Debug for KeyfileLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("KeyfileLock(..)")
+    }
+}
+
+impl KeyfileLock {
+    fn acquire() -> Result<Self> {
+        let lock_path = files::keyfile_lock_path()?;
+        files::ensure_parent_dir(&lock_path)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)
+            .with_context(|| format!("Failed to open keyfile lock {lock_path:?}"))?;
+
+        loop {
+            match Flock::lock(file, FlockArg::LockExclusive) {
+                Ok(guard) => return Ok(Self(guard)),
+                Err((returned, Errno::EINTR)) => file = returned,
+                Err((_, cause)) => {
+                    return Err(anyhow!(
+                        "Failed to lock keyfile lock {lock_path:?}: {cause}"
+                    ));
+                }
+            }
+        }
+    }
+}
 
 fn generate_private_key() -> PrivateKey {
     PrivateKey::random(
@@ -170,11 +213,11 @@ pub struct Keys {
     version: u32,
     password_hash: String,
     keys: Vec<Key>,
+    #[serde(skip)]
+    _lock: Option<KeyfileLock>,
 }
 
 impl Keys {
-    // TODO: perhaps we should place a lock on the keyfile while this struct exists?
-
     fn save_to_file(&self) -> Result<()> {
         let path = files::keyfile_path()?;
         let contents = ron::ser::to_string(self).context("failed to serialise keys")?;
@@ -188,6 +231,7 @@ impl Keys {
             version: 2,
             password_hash: hash_password(&password)?,
             keys: Vec::new(),
+            _lock: None,
         };
 
         s.save_to_file()?;
@@ -228,13 +272,35 @@ impl Keys {
         Ok(Some(keys))
     }
 
+    /// Load the keyfile for read-only use without holding the writer lock.
+    /// If the file does not exist yet, acquires the lock before initializing.
     pub fn load() -> Result<Self> {
+        if let Some(keys) = Self::load_existing()? {
+            return Ok(keys);
+        }
+
+        let _lock = KeyfileLock::acquire()?;
         if let Some(keys) = Self::load_existing()? {
             return Ok(keys);
         }
 
         eprintln!("Keys file does not exist yet. A new one will be created.");
         Self::init_default()
+    }
+
+    /// Acquire the exclusive keyfile lock and load the keyfile for mutation.
+    /// The lock remains held until the returned `Keys` value is dropped.
+    pub fn load_for_write() -> Result<Self> {
+        let lock = KeyfileLock::acquire()?;
+        let mut keys = match Self::load_existing()? {
+            Some(keys) => keys,
+            None => {
+                eprintln!("Keys file does not exist yet. A new one will be created.");
+                Self::init_default()?
+            }
+        };
+        keys._lock = Some(lock);
+        Ok(keys)
     }
 
     pub fn summaries(&self) -> Vec<KeySummary> {
@@ -607,6 +673,7 @@ mod tests {
                 attached_litterboxes: Vec::new(),
                 no_confirm_litterboxes: Vec::new(),
             }],
+            _lock: None,
         };
 
         assert_eq!(
@@ -681,6 +748,7 @@ mod tests {
                 Key::new("auto-key", password, &key_b).unwrap(),
                 Key::new("other-key", password, &key_c).unwrap(),
             ],
+            _lock: None,
         };
 
         keys.attach_in_memory("confirm-key", "box1", false).unwrap();
@@ -721,5 +789,63 @@ mod tests {
             keys.attach_in_memory("confirm-key", "../bad", false)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn load_for_write_serializes_concurrent_keyfile_updates() {
+        use crate::env::test_env::EnvGuard;
+        use std::sync::{Arc, Barrier};
+
+        let dir =
+            std::env::temp_dir().join(format!("litterbox-keys-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _env_guard = EnvGuard::set(&[("XDG_DATA_HOME", Some(dir.to_str().unwrap()))]);
+
+        let initial = Keys {
+            version: 2,
+            password_hash: String::new(),
+            keys: vec![
+                Key {
+                    name: "key-a".into(),
+                    encrypted_key: Vec::new(),
+                    attached_litterboxes: Vec::new(),
+                    no_confirm_litterboxes: Vec::new(),
+                },
+                Key {
+                    name: "key-b".into(),
+                    encrypted_key: Vec::new(),
+                    attached_litterboxes: Vec::new(),
+                    no_confirm_litterboxes: Vec::new(),
+                },
+            ],
+            _lock: None,
+        };
+        initial.save_to_file().unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            let mut keys = Keys::load_for_write().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            keys.attach("key-a", "box1", false).unwrap();
+        });
+        let b2 = Arc::clone(&barrier);
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            let mut keys = Keys::load_for_write().unwrap();
+            keys.attach("key-b", "box2", true).unwrap();
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let final_keys = Keys::load_existing().unwrap().unwrap();
+        assert!(final_keys.key("key-a").unwrap().is_attached("box1"));
+        assert!(final_keys.key("key-b").unwrap().is_attached("box2"));
+        assert!(final_keys.key("key-b").unwrap().is_no_confirm("box2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

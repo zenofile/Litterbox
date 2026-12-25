@@ -23,8 +23,10 @@ use std::{
     collections::{HashSet, VecDeque},
     ffi::OsStr,
     fs,
+    io::ErrorKind,
     os::unix::fs::symlink,
-    process::{Command as ProcessCommand, Stdio},
+    path::Path,
+    process::{Command as ProcessCommand, ExitCode, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -42,7 +44,7 @@ pub struct Command {
 }
 
 impl Command {
-    pub fn run(self) -> Result<()> {
+    pub fn run(self) -> Result<ExitCode> {
         let uid = Uid::from_raw(self.args.uid);
         let gid = Gid::from_raw(self.args.gid);
 
@@ -73,14 +75,55 @@ impl Command {
     }
 }
 
+fn shadow_su_binary(bin_dir: &Path, su_bin: &str, target: &Path) -> Result<()> {
+    let link_path = bin_dir.join(su_bin);
+    if let Ok(existing_target) = fs::read_link(&link_path)
+        && existing_target == target
+    {
+        return Ok(());
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&link_path)
+        && meta.is_dir()
+    {
+        bail!("Refusing to replace directory {}", link_path.display());
+    }
+
+    let tmp_path = bin_dir.join(format!(".{su_bin}.lbx-tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    symlink(target, &tmp_path)
+        .with_context(|| format!("Failed to create temporary symlink {}", tmp_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, &link_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("Failed to replace {}", link_path.display()));
+    }
+
+    Ok(())
+}
+
 fn prepare_privileges(uid: Uid, gid: Gid, keep_root: bool) -> Result<()> {
     let xdg_runtime_dir = env::xdg_runtime_dir().context("$XDG_RUNTIME_DIR is not set")?;
     chown(&xdg_runtime_dir, Some(uid), Some(gid))
         .context("Failed to set owner of $XDG_RUNTIME_DIR")?;
 
     if !keep_root {
+        let bin_dir = Path::new("/usr/bin");
+        let target = Path::new(LBX_INIT_PATH);
         for su_bin in SU_BINARIES {
-            let _ = symlink(LBX_INIT_PATH, format!("/usr/bin/{su_bin}"));
+            if let Err(err) = shadow_su_binary(bin_dir, su_bin, target) {
+                let io_kind = err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                    .map(std::io::Error::kind);
+                if matches!(
+                    io_kind,
+                    Some(ErrorKind::NotFound | ErrorKind::ReadOnlyFilesystem)
+                ) {
+                    warn!("Could not shadow /usr/bin/{su_bin}: {err:#}");
+                } else {
+                    return Err(err);
+                }
+            }
         }
 
         setgid(gid)?;
@@ -95,6 +138,13 @@ fn prepare_privileges(uid: Uid, gid: Gid, keep_root: bool) -> Result<()> {
 
 fn should_override_root_home(keep_root: bool, current_home: Option<&str>) -> bool {
     keep_root && matches!(current_home, None | Some(CONTAINER_HOME))
+}
+
+fn is_fish_shell(shell: &str) -> bool {
+    Path::new(shell)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name == "fish")
 }
 
 fn build_shell_command(
@@ -118,17 +168,18 @@ fn build_shell_command(
     cmd.arg("-l");
 
     if let Some(command) = &opts.command {
-        // We can't use Command::args for "command" because shells generally
-        // expect a single argument for the "-c" option.
-        let mut exec_args = command.clone();
-        for arg in &opts.args {
-            exec_args.push(" ");
-            exec_args.push(arg);
-        }
-
-        // Have the shell execute just `exec_args` and then exit.
+        // Pass the command and arguments as positional parameters so spaces,
+        // quotes, and shell metacharacters are preserved verbatim.
         cmd.arg("-c");
-        cmd.arg(exec_args);
+        if is_fish_shell(shell) {
+            cmd.arg("exec $argv");
+            cmd.arg("--");
+        } else {
+            cmd.arg(r#"exec "$@""#);
+            cmd.arg("_");
+        }
+        cmd.arg(command);
+        cmd.args(&opts.args);
     }
 
     cmd
@@ -159,7 +210,11 @@ fn interrupt_count() -> usize {
     INTERRUPT_COUNT.load(Ordering::Relaxed)
 }
 
-fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour) -> Result<()> {
+fn reap_children(
+    shell_pid: Pid,
+    program: &OsStr,
+    wait_behaviour: WaitBehaviour,
+) -> Result<ExitCode> {
     reap_children_with(
         shell_pid,
         program,
@@ -169,6 +224,7 @@ fn reap_children(shell_pid: Pid, program: &OsStr, wait_behaviour: WaitBehaviour)
         || interrupt_count() > 0,
         || terminate_background_processes(TERMINATE_GRACE_PERIOD, || interrupt_count() >= 2),
     )
+    .map(ExitCode::from)
 }
 
 fn reap_children_with<FWait, FInstall, FInterrupted, FTerminate>(
@@ -179,7 +235,7 @@ fn reap_children_with<FWait, FInstall, FInterrupted, FTerminate>(
     mut install_interrupt_handler: FInstall,
     mut is_interrupted: FInterrupted,
     mut terminate_children: FTerminate,
-) -> Result<()>
+) -> Result<u8>
 where
     FWait: FnMut(WaitPidFlag) -> nix::Result<WaitStatus>,
     FInstall: FnMut() -> Result<()>,
@@ -188,33 +244,35 @@ where
 {
     let mut waitpid_flags = WaitPidFlag::empty();
     let mut waiting_in_foreground = false;
+    let mut exit_code: u8 = 0;
 
     loop {
         if waiting_in_foreground && is_interrupted() {
             info!("Interrupt received; terminating background processes...");
             terminate_children()?;
+            if exit_code == 0 {
+                exit_code = 130;
+            }
             break;
         }
 
         match wait_for_child(waitpid_flags) {
-            Ok(WaitStatus::Exited(pid, exit_code)) => {
+            Ok(WaitStatus::Exited(pid, status)) => {
                 if pid == shell_pid {
-                    debug!("Login shell {program:?} (PID: {pid}) exited with status {exit_code}");
-
-                    if exit_code != 0 {
-                        bail!("Failed to execute {program:?} (exit status {exit_code})");
-                    }
+                    debug!("Login shell {program:?} (PID: {pid}) exited with status {status}");
+                    exit_code = (status & 0xff) as u8;
 
                     // Activate the `WaitStatus::StillAlive` arm.
                     waitpid_flags |= WaitPidFlag::WNOHANG;
                 } else {
-                    debug!("Child process {pid} exited with status {exit_code}");
+                    debug!("Child process {pid} exited with status {status}");
                 }
             }
 
             Ok(WaitStatus::Signaled(pid, signal, _)) => {
                 if pid == shell_pid {
                     warn!("Login shell {program:?} (PID: {pid}) was killed with signal {signal}");
+                    exit_code = ((128 + signal as i32) & 0xff) as u8;
 
                     // Activate the `WaitStatus::StillAlive` arm.
                     waitpid_flags |= WaitPidFlag::WNOHANG;
@@ -265,7 +323,7 @@ where
         }
     }
 
-    Ok(())
+    Ok(exit_code)
 }
 
 fn read_direct_child_pids(pid: i32) -> Vec<i32> {
@@ -425,7 +483,7 @@ mod tests {
             root: true,
             wait: WaitBehaviour::Background,
             command: Some(OsString::from("echo")),
-            args: vec![OsString::from("hello"), OsString::from("world")],
+            args: vec![OsString::from("hello world"), OsString::from("$HOME")],
         };
         let cmd = build_shell_command("/bin/zsh", &exec_opts, Some(CONTAINER_HOME));
         assert_eq!(cmd.get_program(), OsStr::new("/bin/zsh"));
@@ -434,12 +492,131 @@ mod tests {
             vec![
                 OsStr::new("-l"),
                 OsStr::new("-c"),
-                OsStr::new("echo hello world")
+                OsStr::new(r#"exec "$@""#),
+                OsStr::new("_"),
+                OsStr::new("echo"),
+                OsStr::new("hello world"),
+                OsStr::new("$HOME"),
             ]
         );
         let envs: Vec<_> = cmd.get_envs().collect();
         assert!(envs.contains(&(OsStr::new("RUST_LOG"), None)));
         assert!(envs.contains(&(OsStr::new("HOME"), Some(OsStr::new(CONTAINER_ROOT_HOME)))));
+
+        let fish_cmd = build_shell_command("/usr/bin/fish", &exec_opts, Some(CONTAINER_HOME));
+        assert_eq!(
+            fish_cmd.get_args().collect::<Vec<_>>(),
+            vec![
+                OsStr::new("-l"),
+                OsStr::new("-c"),
+                OsStr::new("exec $argv"),
+                OsStr::new("--"),
+                OsStr::new("echo"),
+                OsStr::new("hello world"),
+                OsStr::new("$HOME"),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_shell_command_preserves_spaces_quotes_and_metacharacters() {
+        let opts = CommonEntrypointOptions {
+            root: false,
+            wait: WaitBehaviour::Foreground,
+            command: Some(OsString::from("printf")),
+            args: vec![
+                OsString::from("%s|"),
+                OsString::from("a b"),
+                OsString::from("$HOME"),
+                OsString::from("it's"),
+                OsString::from(r"back\slash\"),
+                OsString::from("semi;colon"),
+            ],
+        };
+
+        for shell in ["/bin/sh", "fish"] {
+            let mut cmd = build_shell_command(shell, &opts, Some(CONTAINER_HOME));
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            let output = match cmd.output() {
+                Ok(output) => output,
+                Err(err) if err.kind() == ErrorKind::NotFound && shell == "fish" => continue,
+                Err(err) => panic!("failed to run {shell}: {err}"),
+            };
+            assert!(
+                output.status.success(),
+                "{shell} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                r"a b|$HOME|it's|back\slash\|semi;colon|",
+                "unexpected output for shell {shell}"
+            );
+        }
+    }
+
+    #[test]
+    fn reap_children_preserves_nonzero_exit_code_and_signal_status() {
+        let shell_pid = Pid::from_raw(100);
+
+        let mut exited_events =
+            VecDeque::from([Ok(WaitStatus::Exited(shell_pid, 42)), Err(Errno::ECHILD)]);
+        let code = reap_children_with(
+            shell_pid,
+            OsStr::new("/bin/bash"),
+            WaitBehaviour::Foreground,
+            |_| exited_events.pop_front().unwrap(),
+            || Ok(()),
+            || false,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(code, 42);
+
+        let mut signaled_events = VecDeque::from([
+            Ok(WaitStatus::Signaled(shell_pid, Signal::SIGKILL, false)),
+            Err(Errno::ECHILD),
+        ]);
+        let code = reap_children_with(
+            shell_pid,
+            OsStr::new("/bin/bash"),
+            WaitBehaviour::Foreground,
+            |_| signaled_events.pop_front().unwrap(),
+            || Ok(()),
+            || false,
+            || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(code, 128 + Signal::SIGKILL as u8);
+    }
+
+    #[test]
+    fn shadow_su_binary_creates_and_replaces_existing_binaries() {
+        let dir = std::env::temp_dir().join(format!("lbx-init-shadow-su-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = Path::new(LBX_INIT_PATH);
+
+        // Missing binary: creates symlink.
+        shadow_su_binary(&dir, "doas", target).unwrap();
+        assert_eq!(fs::read_link(dir.join("doas")).unwrap(), target);
+
+        // Already pointing to target: idempotent no-op.
+        shadow_su_binary(&dir, "doas", target).unwrap();
+        assert_eq!(fs::read_link(dir.join("doas")).unwrap(), target);
+
+        // Pre-existing regular binary (e.g. /usr/bin/sudo): replaced with symlink.
+        let sudo_path = dir.join("sudo");
+        fs::write(&sudo_path, b"real sudo").unwrap();
+        shadow_su_binary(&dir, "sudo", target).unwrap();
+        assert_eq!(fs::read_link(&sudo_path).unwrap(), target);
+
+        // Pre-existing directory: refused safely.
+        let dir_entry = dir.join("run0");
+        fs::create_dir(&dir_entry).unwrap();
+        assert!(shadow_su_binary(&dir, "run0", target).is_err());
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -455,7 +632,7 @@ mod tests {
         let interrupted = std::cell::Cell::new(false);
         let mut terminated = false;
 
-        reap_children_with(
+        let code = reap_children_with(
             shell_pid,
             OsStr::new("/bin/bash"),
             WaitBehaviour::Foreground,
@@ -477,6 +654,8 @@ mod tests {
             },
         )
         .unwrap();
+
+        assert_eq!(code, 130);
 
         assert!(
             handler_installed,

@@ -1,8 +1,9 @@
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
 use log::{debug, info, warn};
 use nix::{
     errno::Errno,
+    fcntl::{Flock, FlockArg},
     poll::{PollFd, PollFlags, poll},
     sys::{
         inotify::{AddWatchFlags, InitFlags, Inotify},
@@ -14,8 +15,8 @@ use nix::{
 use shared::entrypoint::SESSION_LOCK_PATH;
 use std::{
     ffi::OsStr,
-    fs,
-    io::ErrorKind,
+    fs::{self, File},
+    io::{ErrorKind, Read},
     os::fd::AsFd,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
@@ -55,7 +56,10 @@ impl Command {
         install_shutdown_signal_handlers()?;
 
         debug!("Waiting for sessions and background processes to end");
-        wait_for_sessions_and_background_processes(
+        // Keep the shared lock on `/session.lock` while shutting down so any
+        // concurrent `litterbox enter` waits for PID 1 to exit before reading
+        // container state and registering a new session.
+        let _shutdown_lock = wait_for_sessions_and_background_processes(
             session_lock_path,
             &inotify,
             &mut satellite_pid,
@@ -95,14 +99,48 @@ fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
 }
 
-fn session_lock_is_empty(session_lock_path: &Path) -> bool {
-    match fs::read_to_string(session_lock_path) {
-        Ok(content) => content.trim().is_empty(),
-        Err(e) if e.kind() == ErrorKind::NotFound => true,
-        Err(e) => {
-            log::error!("Failed to read session lock file: {e}");
-            true
+enum SessionLockState {
+    Empty(Option<Flock<File>>),
+    Active,
+    Interrupted,
+}
+
+fn inspect_session_lock(
+    session_lock_path: &Path,
+    is_shutdown_requested: &mut impl FnMut() -> bool,
+) -> Result<SessionLockState> {
+    let mut file = match File::open(session_lock_path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SessionLockState::Empty(None)),
+        Err(e) => return Err(e).context("Failed to open session lock file"),
+    };
+
+    let mut locked = loop {
+        if is_shutdown_requested() {
+            return Ok(SessionLockState::Interrupted);
         }
+
+        match Flock::lock(file, FlockArg::LockShared) {
+            Ok(locked) => break locked,
+            Err((returned, Errno::EINTR)) => {
+                file = returned;
+                continue;
+            }
+            Err((_, cause)) => {
+                return Err(anyhow!("Failed to lock session lock file: {cause}"));
+            }
+        }
+    };
+
+    let mut content = String::new();
+    locked
+        .read_to_string(&mut content)
+        .context("Failed to read session lock file")?;
+
+    if content.trim().is_empty() {
+        Ok(SessionLockState::Empty(Some(locked)))
+    } else {
+        Ok(SessionLockState::Active)
     }
 }
 
@@ -110,7 +148,7 @@ fn wait_for_sessions_and_background_processes(
     session_lock_path: &Path,
     inotify: &Inotify,
     satellite_pid: &mut Option<i32>,
-) -> Result<()> {
+) -> Result<Option<Flock<File>>> {
     wait_for_sessions_and_background_processes_with(
         session_lock_path,
         inotify,
@@ -128,7 +166,7 @@ fn wait_for_sessions_and_background_processes_with<FShutdown, FReap, FHasChildre
     mut is_shutdown_requested: FShutdown,
     mut reap_children: FReap,
     mut has_background_children: FHasChildren,
-) -> Result<()>
+) -> Result<Option<Flock<File>>>
 where
     FShutdown: FnMut() -> bool,
     FReap: FnMut(&mut Option<i32>) -> Result<()>,
@@ -141,27 +179,45 @@ where
 
         if is_shutdown_requested() {
             debug!("Shutdown requested while waiting");
-            break;
+            return Ok(None);
         }
 
-        let lock_empty = session_lock_is_empty(session_lock_path);
-        let has_background = has_background_children(*satellite_pid);
-
-        if lock_empty && !has_background {
-            if satellite_pid.is_some() {
-                debug!("All sessions ended and only xwayland-satellite remains");
-            } else {
-                debug!("All sessions and background processes ended");
+        let lock_empty = match inspect_session_lock(session_lock_path, &mut is_shutdown_requested) {
+            Ok(SessionLockState::Empty(guard)) => {
+                let has_background = has_background_children(*satellite_pid);
+                if !has_background {
+                    if satellite_pid.is_some() {
+                        debug!("All sessions ended and only xwayland-satellite remains");
+                    } else {
+                        debug!("All sessions and background processes ended");
+                    }
+                    return Ok(guard);
+                }
+                // Background processes are still alive; release the shared lock
+                // immediately so new sessions can register.
+                drop(guard);
+                if !logged_background_wait {
+                    debug!("All sessions ended; waiting for remaining background processes");
+                    logged_background_wait = true;
+                }
+                true
             }
-            break;
-        }
-
-        if lock_empty && has_background && !logged_background_wait {
-            debug!("All sessions ended; waiting for remaining background processes");
-            logged_background_wait = true;
-        } else if !lock_empty {
-            logged_background_wait = false;
-        }
+            Ok(SessionLockState::Active) => {
+                logged_background_wait = false;
+                false
+            }
+            Ok(SessionLockState::Interrupted) => {
+                debug!("Shutdown requested while waiting for session lock");
+                return Ok(None);
+            }
+            Err(err) => {
+                // Never assume all sessions have ended when reading the lockfile
+                // fails; log the error and retry on the next poll cycle.
+                log::error!("Failed to inspect session lock file: {err:#}");
+                logged_background_wait = false;
+                false
+            }
+        };
 
         let poll_timeout_ms = if lock_empty {
             REAP_POLL_INTERVAL_MS
@@ -188,8 +244,6 @@ where
             Err(cause) => return Err(cause.into()),
         }
     }
-
-    Ok(())
 }
 
 fn clear_reaped_satellite_pid(satellite_pid: &mut Option<i32>, reaped_pid: Pid) {
@@ -503,7 +557,135 @@ mod tests {
         wait_exited.store(true, Ordering::SeqCst);
 
         driver.join().unwrap();
-        assert!(session_lock_is_empty(&lock_path));
+        assert!(matches!(
+            inspect_session_lock(&lock_path, &mut || false).unwrap(),
+            SessionLockState::Empty(_)
+        ));
+        let _ = fs::remove_dir_all(lock_path.parent().unwrap());
+    }
+
+    #[test]
+    fn read_error_on_session_lock_does_not_trigger_shutdown() {
+        let dir =
+            std::env::temp_dir().join(format!("lbx-init-wait-read-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // A directory at the lock path causes `read_to_string` to fail with EISDIR
+        // even when running as root.
+        let lock_dir = dir.join("session.lock");
+        fs::create_dir(&lock_dir).unwrap();
+
+        let inotify = Inotify::init(InitFlags::empty()).unwrap();
+        inotify
+            .add_watch(
+                &lock_dir,
+                AddWatchFlags::IN_MODIFY
+                    | AddWatchFlags::IN_CLOSE_WRITE
+                    | AddWatchFlags::IN_DELETE_SELF,
+            )
+            .unwrap();
+
+        let shutdown = std::sync::Arc::new(AtomicBool::new(false));
+        let shutdown_flag = std::sync::Arc::clone(&shutdown);
+        let signaler = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(180));
+            shutdown_flag.store(true, Ordering::SeqCst);
+        });
+
+        let started = Instant::now();
+        let mut satellite_pid = None;
+        let guard = wait_for_sessions_and_background_processes_with(
+            &lock_dir,
+            &inotify,
+            &mut satellite_pid,
+            || shutdown.load(Ordering::SeqCst),
+            |_| Ok(()),
+            |_| false,
+        )
+        .unwrap();
+
+        assert!(guard.is_none());
+        assert!(
+            shutdown.load(Ordering::SeqCst),
+            "wait must not exit on lockfile read error before shutdown is requested"
+        );
+        assert!(started.elapsed() >= Duration::from_millis(150));
+
+        signaler.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_holds_shared_lock_on_shutdown_and_observes_flocked_writer() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let (lock_path, inotify) = create_test_lock("flock-shutdown", "");
+
+        // Hold an exclusive lock and write a PID before releasing it; wait must
+        // block on LOCK_SH, see the new PID, and keep running until cleared.
+        let writer_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let mut writer_lock = Flock::lock(writer_file, FlockArg::LockExclusive).unwrap();
+
+        let wait_exited = std::sync::Arc::new(AtomicBool::new(false));
+        let exited_flag = std::sync::Arc::clone(&wait_exited);
+        let thread_lock_path = lock_path.clone();
+
+        let driver = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            writer_lock.seek(SeekFrom::Start(0)).unwrap();
+            writer_lock.write_all(b"99999\n").unwrap();
+            writer_lock.flush().unwrap();
+            drop(writer_lock);
+
+            thread::sleep(Duration::from_millis(150));
+            assert!(
+                !exited_flag.load(Ordering::SeqCst),
+                "wait must stay running after flocked writer registered a session"
+            );
+
+            fs::write(&thread_lock_path, "").unwrap();
+        });
+
+        let mut satellite_pid = None;
+        let shutdown_lock = wait_for_sessions_and_background_processes_with(
+            &lock_path,
+            &inotify,
+            &mut satellite_pid,
+            || false,
+            |_| Ok(()),
+            |_| false,
+        )
+        .unwrap();
+        wait_exited.store(true, Ordering::SeqCst);
+
+        driver.join().unwrap();
+
+        let guard = shutdown_lock.expect("shutdown should retain shared lock guard");
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(
+            matches!(
+                Flock::lock(probe, FlockArg::LockExclusiveNonblock),
+                Err((_, Errno::EWOULDBLOCK))
+            ),
+            "exclusive lock must block while wait holds shutdown lock"
+        );
+        drop(guard);
+
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(Flock::lock(probe, FlockArg::LockExclusiveNonblock).is_ok());
+
         let _ = fs::remove_dir_all(lock_path.parent().unwrap());
     }
 

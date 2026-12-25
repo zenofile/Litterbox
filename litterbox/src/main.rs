@@ -1,4 +1,5 @@
 use clap::Parser;
+use std::process::ExitCode;
 
 mod agent;
 mod commands;
@@ -23,8 +24,14 @@ struct Args {
     command: crate::commands::Command,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
     let args = Args::parse();
     shared::logging::init();
-    args.command.run()
+    match args.command.run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            ExitCode::FAILURE
+        }
+    }
 }

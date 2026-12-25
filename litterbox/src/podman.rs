@@ -11,7 +11,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitCode, ExitStatus, Stdio},
 };
 
 use crate::{
@@ -215,8 +215,8 @@ fn take_unique<T>(mut items: Vec<T>, kind: &str, lbx_name: &str) -> Result<Optio
 }
 
 pub struct ExecOptions {
-    pub interactive: bool,
-    pub tty: bool,
+    pub interactive: Option<bool>,
+    pub tty: Option<bool>,
     pub workdir: Option<PathBuf>,
     pub allow_paths: Vec<PathBuf>,
     pub env_vars: Vec<String>,
@@ -840,14 +840,15 @@ pub fn remove_image(image_id: &str) -> Result<()> {
 
 fn build_exec_args(container_id: &str, options: ExecOptions, uid: u32, gid: u32) -> Vec<OsString> {
     let mut args = vec![OsString::from("exec")];
+    let default_io = options.opts.command.is_none();
 
     // Assume -t if we are launching the login shell
-    if options.tty || options.opts.command.is_none() {
+    if options.tty.unwrap_or(default_io) {
         args.push(OsString::from("--tty"));
     }
 
     // Assume -i if we are launching the login shell
-    if options.interactive || options.opts.command.is_none() {
+    if options.interactive.unwrap_or(default_io) {
         args.push(OsString::from("--interactive"));
     }
 
@@ -882,7 +883,34 @@ fn build_exec_args(container_id: &str, options: ExecOptions, uid: u32, gid: u32)
     args
 }
 
-pub async fn exec_entrypoint(container_id: &str, options: ExecOptions) -> Result<()> {
+fn exit_code_from_status(status: ExitStatus) -> ExitCode {
+    use std::os::unix::process::ExitStatusExt;
+
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|sig| 128 + sig))
+        .unwrap_or(1);
+    ExitCode::from((code & 0xff) as u8)
+}
+
+async fn wait_for_exec_child(
+    mut exec_child: tokio::process::Child,
+    ctrl_c: impl Future<Output = ()>,
+) -> Result<ExitCode> {
+    tokio::select! {
+        res = exec_child.wait() => {
+            let status = res.context("Failed to wait for podman exec")?;
+            Ok(exit_code_from_status(status))
+        }
+        () = ctrl_c => {
+            let _ = exec_child.kill().await;
+            let _ = exec_child.wait().await;
+            Ok(ExitCode::from(130))
+        }
+    }
+}
+
+pub async fn exec_entrypoint(container_id: &str, options: ExecOptions) -> Result<ExitCode> {
     use tokio::process::Command;
 
     let mut exec_cmd = Command::new("podman");
@@ -894,20 +922,17 @@ pub async fn exec_entrypoint(container_id: &str, options: ExecOptions) -> Result
     ));
 
     trace_arguments(exec_cmd.as_std());
-    let mut exec_child = exec_cmd.spawn().context("Failed to run podman command")?;
+    let exec_child = exec_cmd.spawn().context("Failed to run podman command")?;
     debug!("Entering Litterbox...");
 
-    tokio::select! {
-        _ = exec_child.wait() => {}
-        _ = tokio::signal::ctrl_c() => {
-            let _ = exec_child.kill().await;
-            let _ = exec_child.wait().await;
-        }
-    }
+    let exit_code = wait_for_exec_child(exec_child, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
 
     debug!("Exited Litterbox");
 
-    Ok(())
+    Ok(exit_code)
 }
 
 fn wait_for_podman(mut child: Child) -> Result<()> {
@@ -1245,8 +1270,8 @@ mod tests {
         let login_args = build_exec_args(
             "cid123",
             ExecOptions {
-                interactive: false,
-                tty: false,
+                interactive: None,
+                tty: None,
                 workdir: None,
                 allow_paths: vec![PathBuf::from(CONTAINER_SHARED_DIR)],
                 env_vars: vec!["TERM=xterm".into()],
@@ -1286,11 +1311,34 @@ mod tests {
             ]
         );
 
+        // Explicit --tty=false / --interactive=false must be respected even with no command.
+        let login_no_io_args = build_exec_args(
+            "cid123",
+            ExecOptions {
+                interactive: Some(false),
+                tty: Some(false),
+                workdir: None,
+                allow_paths: Vec::new(),
+                env_vars: Vec::new(),
+                additional_flags: Vec::new(),
+                opts: CommonEntrypointOptions {
+                    root: false,
+                    wait: WaitBehaviour::Foreground,
+                    command: None,
+                    args: Vec::new(),
+                },
+            },
+            1000,
+            1000,
+        );
+        assert!(!login_no_io_args.contains(&OsString::from("--tty")));
+        assert!(!login_no_io_args.contains(&OsString::from("--interactive")));
+
         let command_args = build_exec_args(
             "cid123",
             ExecOptions {
-                interactive: false,
-                tty: false,
+                interactive: None,
+                tty: None,
                 workdir: Some(PathBuf::from("/root")),
                 allow_paths: Vec::new(),
                 env_vars: Vec::new(),
@@ -1328,6 +1376,71 @@ mod tests {
                 "-la",
             ]
         );
+
+        let command_with_io = build_exec_args(
+            "cid123",
+            ExecOptions {
+                interactive: Some(true),
+                tty: Some(true),
+                workdir: None,
+                allow_paths: Vec::new(),
+                env_vars: Vec::new(),
+                additional_flags: Vec::new(),
+                opts: CommonEntrypointOptions {
+                    root: false,
+                    wait: WaitBehaviour::Foreground,
+                    command: Some(OsString::from("vim")),
+                    args: Vec::new(),
+                },
+            },
+            1000,
+            1000,
+        );
+        assert!(command_with_io.contains(&OsString::from("--tty")));
+        assert!(command_with_io.contains(&OsString::from("--interactive")));
+    }
+
+    #[test]
+    fn wait_for_exec_child_propagates_exit_codes_signals_and_ctrl_c() {
+        crate::utils::block_on(async {
+            let ok_child = tokio::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .unwrap();
+            let code = wait_for_exec_child(ok_child, std::future::pending())
+                .await
+                .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+
+            let fail_child = tokio::process::Command::new("sh")
+                .args(["-c", "exit 42"])
+                .spawn()
+                .unwrap();
+            let code = wait_for_exec_child(fail_child, std::future::pending())
+                .await
+                .unwrap();
+            assert_eq!(code, ExitCode::from(42));
+
+            let signaled_child = tokio::process::Command::new("sh")
+                .args(["-c", "kill -9 $$"])
+                .spawn()
+                .unwrap();
+            let code = wait_for_exec_child(signaled_child, std::future::pending())
+                .await
+                .unwrap();
+            assert_eq!(code, ExitCode::from(137));
+
+            let sleep_child = tokio::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let code = wait_for_exec_child(sleep_child, async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            })
+            .await
+            .unwrap();
+            assert_eq!(code, ExitCode::from(130));
+        });
     }
 
     #[test]

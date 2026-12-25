@@ -37,18 +37,16 @@ pub enum Command {
 
 impl Command {
     pub fn run(self) -> Result<()> {
-        let keys = Keys::load()?;
-
         match self {
-            Command::List(command) => command.run(keys),
-            Command::Generate(command) => command.run(keys),
-            Command::Import(command) => command.run(keys),
-            Command::Delete(command) => command.run(keys),
-            Command::Attach(command) => command.run(keys),
-            Command::Detach(command) => command.run(keys),
-            Command::Export(command) => command.run(keys),
-            Command::Print(command) => command.run(keys),
-            Command::ChangePassword(command) => command.run(keys),
+            Command::List(command) => command.run(Keys::load()?),
+            Command::Export(command) => command.run(Keys::load()?),
+            Command::Print(command) => command.run(Keys::load()?),
+            Command::Generate(command) => command.run(Keys::load_for_write()?),
+            Command::Import(command) => command.run(Keys::load_for_write()?),
+            Command::Delete(command) => command.run(Keys::load_for_write()?),
+            Command::Attach(command) => command.run(Keys::load_for_write()?),
+            Command::Detach(command) => command.run(Keys::load_for_write()?),
+            Command::ChangePassword(command) => command.run(Keys::load_for_write()?),
         }
     }
 }
