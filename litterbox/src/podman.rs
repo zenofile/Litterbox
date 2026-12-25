@@ -155,6 +155,9 @@ pub struct Container {
 
     #[serde(rename = "State")]
     pub state: ContainerState,
+
+    #[serde(rename = "Pid", default)]
+    pub pid: Option<i32>,
 }
 
 impl Container {
@@ -1224,6 +1227,7 @@ mod tests {
                 wayland_socket: None,
             },
             state: ContainerState::Running,
+            pid: None,
         };
 
         let err = recreate_container("dev", &running, &settings, None).unwrap_err();
@@ -1495,6 +1499,7 @@ mod tests {
                 wayland_socket: None,
             },
             state: ContainerState::Exited,
+            pid: None,
         };
 
         let expected = Path::new("/usr/local/bin/lbx-init");

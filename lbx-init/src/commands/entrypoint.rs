@@ -75,7 +75,15 @@ impl Command {
     }
 }
 
-fn shadow_su_binary(bin_dir: &Path, su_bin: &str, target: &Path) -> Result<()> {
+const PRIMARY_SU_BIN_DIR: &str = "/usr/bin";
+const EXTRA_SU_BIN_DIRS: &[&str] = &["/usr/local/bin", "/bin", "/usr/sbin", "/sbin"];
+
+fn shadow_su_binary(
+    bin_dir: &Path,
+    su_bin: &str,
+    target: &Path,
+    create_if_missing: bool,
+) -> Result<()> {
     let link_path = bin_dir.join(su_bin);
     if let Ok(existing_target) = fs::read_link(&link_path)
         && existing_target == target
@@ -83,19 +91,79 @@ fn shadow_su_binary(bin_dir: &Path, su_bin: &str, target: &Path) -> Result<()> {
         return Ok(());
     }
 
-    if let Ok(meta) = fs::symlink_metadata(&link_path)
-        && meta.is_dir()
-    {
-        bail!("Refusing to replace directory {}", link_path.display());
-    }
+    let target_exists = match fs::symlink_metadata(&link_path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!("Refusing to replace directory {}", link_path.display());
+            }
+            true
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(());
+            }
+            false
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("Failed to inspect {}", link_path.display()));
+        }
+    };
 
     let tmp_path = bin_dir.join(format!(".{su_bin}.lbx-tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_path);
-    symlink(target, &tmp_path)
-        .with_context(|| format!("Failed to create temporary symlink {}", tmp_path.display()))?;
-    if let Err(err) = fs::rename(&tmp_path, &link_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| format!("Failed to replace {}", link_path.display()));
+    let replace_result = symlink(target, &tmp_path)
+        .with_context(|| format!("Failed to create temporary symlink {}", tmp_path.display()))
+        .and_then(|()| {
+            fs::rename(&tmp_path, &link_path).map_err(|err| {
+                let _ = fs::remove_file(&tmp_path);
+                anyhow::Error::new(err)
+                    .context(format!("Failed to replace {}", link_path.display()))
+            })
+        });
+
+    if let Err(err) = replace_result {
+        // Only tolerate missing/read-only bin dirs when no pre-existing su
+        // binary is present. If a real binary exists and cannot be shadowed,
+        // fail closed so it is never left exposed silently.
+        if !target_exists {
+            let io_kind = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .map(std::io::Error::kind);
+            if matches!(
+                io_kind,
+                Some(ErrorKind::NotFound | ErrorKind::ReadOnlyFilesystem)
+            ) {
+                warn!("Could not install shim at {}: {err:#}", link_path.display());
+                return Ok(());
+            }
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn shadow_su_binaries_in(primary_dir: &Path, extra_dirs: &[&Path], target: &Path) -> Result<()> {
+    let mut visited_dirs = HashSet::new();
+    if let Ok(canonical) = fs::canonicalize(primary_dir) {
+        visited_dirs.insert(canonical);
+    }
+
+    for su_bin in SU_BINARIES {
+        shadow_su_binary(primary_dir, su_bin, target, true)?;
+    }
+
+    for &dir in extra_dirs {
+        let Ok(canonical) = fs::canonicalize(dir) else {
+            continue;
+        };
+        if !visited_dirs.insert(canonical) {
+            continue;
+        }
+        for su_bin in SU_BINARIES {
+            shadow_su_binary(dir, su_bin, target, false)?;
+        }
     }
 
     Ok(())
@@ -107,24 +175,12 @@ fn prepare_privileges(uid: Uid, gid: Gid, keep_root: bool) -> Result<()> {
         .context("Failed to set owner of $XDG_RUNTIME_DIR")?;
 
     if !keep_root {
-        let bin_dir = Path::new("/usr/bin");
-        let target = Path::new(LBX_INIT_PATH);
-        for su_bin in SU_BINARIES {
-            if let Err(err) = shadow_su_binary(bin_dir, su_bin, target) {
-                let io_kind = err
-                    .chain()
-                    .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-                    .map(std::io::Error::kind);
-                if matches!(
-                    io_kind,
-                    Some(ErrorKind::NotFound | ErrorKind::ReadOnlyFilesystem)
-                ) {
-                    warn!("Could not shadow /usr/bin/{su_bin}: {err:#}");
-                } else {
-                    return Err(err);
-                }
-            }
-        }
+        let extra_dirs: Vec<&Path> = EXTRA_SU_BIN_DIRS.iter().map(Path::new).collect();
+        shadow_su_binaries_in(
+            Path::new(PRIMARY_SU_BIN_DIR),
+            &extra_dirs,
+            Path::new(LBX_INIT_PATH),
+        )?;
 
         setgid(gid)?;
         setuid(uid)?;
@@ -594,27 +650,53 @@ mod tests {
     fn shadow_su_binary_creates_and_replaces_existing_binaries() {
         let dir = std::env::temp_dir().join(format!("lbx-init-shadow-su-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("usr/bin");
+        let extra = dir.join("usr/local/bin");
+        let merged_bin = dir.join("bin");
+        fs::create_dir_all(&primary).unwrap();
+        fs::create_dir_all(&extra).unwrap();
+        symlink(&primary, &merged_bin).unwrap();
         let target = Path::new(LBX_INIT_PATH);
 
-        // Missing binary: creates symlink.
-        shadow_su_binary(&dir, "doas", target).unwrap();
-        assert_eq!(fs::read_link(dir.join("doas")).unwrap(), target);
+        // Pre-existing regular binaries in both primary and extra dirs are replaced.
+        fs::write(primary.join("sudo"), b"real sudo").unwrap();
+        fs::write(extra.join("doas"), b"real doas").unwrap();
 
-        // Already pointing to target: idempotent no-op.
-        shadow_su_binary(&dir, "doas", target).unwrap();
-        assert_eq!(fs::read_link(dir.join("doas")).unwrap(), target);
+        shadow_su_binaries_in(&primary, &[extra.as_path(), merged_bin.as_path()], target).unwrap();
 
-        // Pre-existing regular binary (e.g. /usr/bin/sudo): replaced with symlink.
-        let sudo_path = dir.join("sudo");
-        fs::write(&sudo_path, b"real sudo").unwrap();
-        shadow_su_binary(&dir, "sudo", target).unwrap();
-        assert_eq!(fs::read_link(&sudo_path).unwrap(), target);
+        // Primary dir gets shims for all SU_BINARIES (creating missing ones too).
+        for su_bin in SU_BINARIES {
+            assert_eq!(fs::read_link(primary.join(su_bin)).unwrap(), target);
+        }
+        // Extra dir replaces pre-existing `doas` without creating missing shims.
+        assert_eq!(fs::read_link(extra.join("doas")).unwrap(), target);
+        assert!(!extra.join("sudo").exists());
+        assert!(!extra.join("run0").exists());
 
-        // Pre-existing directory: refused safely.
-        let dir_entry = dir.join("run0");
-        fs::create_dir(&dir_entry).unwrap();
-        assert!(shadow_su_binary(&dir, "run0", target).is_err());
+        // Idempotent re-run succeeds.
+        shadow_su_binaries_in(&primary, &[extra.as_path()], target).unwrap();
+
+        // Missing primary directory when no binary exists warns and succeeds.
+        shadow_su_binary(&dir.join("missing-dir"), "sudo", target, true).unwrap();
+
+        // Pre-existing directory is refused safely.
+        let bad_dir = dir.join("bad");
+        fs::create_dir_all(bad_dir.join("run0")).unwrap();
+        assert!(shadow_su_binary(&bad_dir, "run0", target, true).is_err());
+
+        // Existing binary in an unwritable directory fails closed (when non-root).
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = dir.join("ro");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::write(ro_dir.join("sudo"), b"real sudo").unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(
+                shadow_su_binary(&ro_dir, "sudo", target, true).is_err(),
+                "existing su binary in unwritable dir must fail closed"
+            );
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }

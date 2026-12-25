@@ -415,12 +415,47 @@ fn write_file_atomic(path: &Path, contents: &str, mode: Option<u32>) -> Result<(
     Ok(())
 }
 
+/// Follow symlinks for non-private config/definition writes so dotfiles-managed
+/// symlinks are preserved and their target file is replaced atomically.
+fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = fs::read_link(&current)
+                    .with_context(|| format!("Failed to read symlink {current:?}"))?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    current
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(current),
+            Err(err) => {
+                return Err(err).with_context(|| format!("Failed to inspect {current:?}"));
+            }
+        }
+    }
+
+    anyhow::bail!("Too many levels of symbolic links while resolving {path:?}");
+}
+
 pub fn write_file(path: &Path, contents: &str) -> Result<()> {
-    write_file_atomic(path, contents, None)
+    let target = resolve_write_target(path)?;
+    let existing_mode = match fs::metadata(&target) {
+        Ok(meta) => Some(meta.permissions().mode() & 0o777),
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => return Err(err).with_context(|| format!("Failed to inspect {target:?}")),
+    };
+    write_file_atomic(&target, contents, existing_mode)
 }
 
 /// Atomically write sensitive data (such as key files or exported private keys)
-/// with owner-only `0600` permissions.
+/// with owner-only `0600` permissions. Intentionally does not follow symlinks.
 pub fn write_private_file(path: &Path, contents: &str) -> Result<()> {
     write_file_atomic(path, contents, Some(0o600))
 }
@@ -845,6 +880,69 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("secret.key")]);
+
+        // write_private_file must not follow symlinks.
+        let outside = dir.join("outside.txt");
+        fs::write(&outside, "keep-me").unwrap();
+        let link = dir.join("private-link.key");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        write_private_file(&link, "private-val").unwrap();
+        assert!(
+            !fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "write_private_file should replace symlink rather than writing through it"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep-me");
+        assert_eq!(fs::read_to_string(&link).unwrap(), "private-val");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_preserves_symlinks_and_existing_permissions() {
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-write-file-symlink-mode-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("dotfiles")).unwrap();
+        fs::create_dir_all(dir.join("config")).unwrap();
+
+        // Symlinked config file: target is updated atomically and symlink stays intact.
+        let target = dir.join("dotfiles/dev.ron");
+        fs::write(&target, "v1").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let link = dir.join("config/dev.ron");
+        std::os::unix::fs::symlink("../dotfiles/dev.ron", &link).unwrap();
+
+        write_file(&link, "v2").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "write_file must preserve symlink"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "v2");
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "write_file must preserve existing permissions"
+        );
+
+        // Regular file with custom permissions preserves them too.
+        let regular = dir.join("config/custom.ron");
+        fs::write(&regular, "a").unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o600)).unwrap();
+        write_file(&regular, "b").unwrap();
+        assert_eq!(
+            fs::metadata(&regular).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read_to_string(&regular).unwrap(), "b");
 
         fs::remove_dir_all(&dir).unwrap();
     }

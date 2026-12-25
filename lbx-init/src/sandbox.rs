@@ -53,8 +53,14 @@ pub fn apply_landlock(allowed_mounts: &[PathBuf]) -> Result<()> {
         .restrict_self()
         .context("Failed to apply Landlock sandbox")?;
     match status.ruleset {
-        RulesetStatus::FullyEnforced | RulesetStatus::PartiallyEnforced => {
+        RulesetStatus::FullyEnforced => {
             debug!("Landlock sandbox applied: {status:?}");
+        }
+        RulesetStatus::PartiallyEnforced => {
+            warn!(
+                "Landlock sandbox is only partially enforced by this kernel ({status:?}); \
+                 some newer Landlock restrictions may not be active"
+            );
         }
         RulesetStatus::NotEnforced => {
             warn!(

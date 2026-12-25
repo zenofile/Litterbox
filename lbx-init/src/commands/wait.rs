@@ -59,7 +59,7 @@ impl Command {
         // Keep the shared lock on `/session.lock` while shutting down so any
         // concurrent `litterbox enter` waits for PID 1 to exit before reading
         // container state and registering a new session.
-        let _shutdown_lock = wait_for_sessions_and_background_processes(
+        let shutdown_lock = wait_for_sessions_and_background_processes(
             session_lock_path,
             &inotify,
             &mut satellite_pid,
@@ -69,6 +69,10 @@ impl Command {
         terminate_remaining_processes(SHUTDOWN_GRACE_PERIOD)?;
 
         info!("Litterbox has finished");
+
+        // Intentionally leak the shared flock fd so the kernel holds the lock
+        // until PID 1 actually exits, eliminating the drop-to-exit gap.
+        std::mem::forget(shutdown_lock);
 
         Ok(())
     }

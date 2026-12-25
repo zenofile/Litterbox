@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Result, anyhow, bail};
 use clap::Args;
 use inquire::Confirm;
 use log::{info, warn};
@@ -85,16 +85,29 @@ impl Command {
 }
 
 fn ensure_container_stopped(container: &podman::Container, lbx_name: &str) -> Result<()> {
-    ensure!(
-        !matches!(
-            container.state,
-            podman::ContainerState::Running
-                | podman::ContainerState::Paused
-                | podman::ContainerState::Stopping
-        ),
-        "Litterbox '{lbx_name}' is currently running. Exit all of its sessions before deleting it."
-    );
-    Ok(())
+    match container.state {
+        podman::ContainerState::Created
+        | podman::ContainerState::Initialized
+        | podman::ContainerState::Stopped
+        | podman::ContainerState::Exited => Ok(()),
+        podman::ContainerState::Running
+        | podman::ContainerState::Paused
+        | podman::ContainerState::Stopping => {
+            bail!(
+                "Litterbox '{lbx_name}' is currently running. Exit all of its sessions before deleting it."
+            )
+        }
+        podman::ContainerState::Removing => {
+            bail!(
+                "Litterbox '{lbx_name}' is already being removed. Wait for the operation to finish and try again."
+            )
+        }
+        ref other => {
+            bail!(
+                "Litterbox '{lbx_name}' is in an unexpected state ({other:?}) and cannot be deleted right now."
+            )
+        }
+    }
 }
 
 fn confirm_deletion(message: &str, help: &str) -> bool {
@@ -123,11 +136,12 @@ mod tests {
                 wayland_socket: None,
             },
             state,
+            pid: None,
         }
     }
 
     #[test]
-    fn ensure_container_stopped_rejects_active_states() {
+    fn ensure_container_stopped_rejects_active_transient_and_unknown_states() {
         for active in [
             podman::ContainerState::Running,
             podman::ContainerState::Paused,
@@ -140,10 +154,20 @@ mod tests {
             );
         }
 
+        let err =
+            ensure_container_stopped(&test_container(podman::ContainerState::Removing), "dev")
+                .unwrap_err();
+        assert!(err.to_string().contains("already being removed"));
+
+        let err = ensure_container_stopped(&test_container(podman::ContainerState::Unknown), "dev")
+            .unwrap_err();
+        assert!(err.to_string().contains("unexpected state"));
+
         for inactive in [
             podman::ContainerState::Exited,
             podman::ContainerState::Stopped,
             podman::ContainerState::Created,
+            podman::ContainerState::Initialized,
         ] {
             ensure_container_stopped(&test_container(inactive), "dev").unwrap();
         }

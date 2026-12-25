@@ -203,16 +203,74 @@ impl Command {
 }
 
 /// Inspect the container's state after session registration, waiting briefly if
-/// Podman is still transitioning the container out of `stopping`.
+/// Podman is still transitioning out of `stopping` or if the container's PID 1
+/// has already exited (or become a zombie) while `conmon` updates Podman's state.
 fn wait_for_stable_container_running(lbx_name: &str) -> Result<bool> {
-    let deadline = Instant::now() + STOPPING_WAIT_TIMEOUT;
+    wait_for_stable_container_running_with(
+        || podman::get_container(lbx_name),
+        is_pid_running_non_zombie,
+        STOPPING_WAIT_TIMEOUT,
+        STOPPING_POLL_INTERVAL,
+    )
+}
+
+fn is_proc_stat_running(stat_content: &str) -> bool {
+    let Some((_, rest)) = stat_content.rsplit_once(')') else {
+        return false;
+    };
+    let Some(state) = rest.trim_start().chars().next() else {
+        return false;
+    };
+    !matches!(state, 'Z' | 'X' | 'x')
+}
+
+fn is_pid_running_non_zombie(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => is_proc_stat_running(&stat),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        // Fall back to `kill(pid, 0)` if `/proc` cannot be read.
+        Err(_) => crate::files::is_pid_alive(Pid::from_raw(pid)),
+    }
+}
+
+fn wait_for_stable_container_running_with<FGet, FAlive>(
+    mut get_container: FGet,
+    mut is_init_alive: FAlive,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<bool>
+where
+    FGet: FnMut() -> Result<Option<Container>>,
+    FAlive: FnMut(i32) -> bool,
+{
+    let deadline = Instant::now() + timeout;
     loop {
-        let state = podman::get_container(lbx_name)?.map(|c| c.state);
-        match state {
-            Some(podman::ContainerState::Stopping) if Instant::now() < deadline => {
-                std::thread::sleep(STOPPING_POLL_INTERVAL);
+        let Some(container) = get_container()? else {
+            return Ok(false);
+        };
+        match container.state {
+            podman::ContainerState::Stopping if Instant::now() < deadline => {
+                std::thread::sleep(poll_interval);
             }
-            Some(podman::ContainerState::Running) => return Ok(true),
+            podman::ContainerState::Running => {
+                if let Some(pid) = container.pid
+                    && pid > 0
+                    && !is_init_alive(pid)
+                    && Instant::now() < deadline
+                {
+                    debug!(
+                        "Container '{}' still reports Running but init PID {pid} has exited; \
+                         waiting for Podman state transition",
+                        container.labels.name
+                    );
+                    std::thread::sleep(poll_interval);
+                    continue;
+                }
+                return Ok(true);
+            }
             _ => return Ok(false),
         }
     }
@@ -697,6 +755,7 @@ mod tests {
                 wayland_socket: None,
             },
             state,
+            pid: None,
         }
     }
 
@@ -978,5 +1037,56 @@ mod tests {
 
         assert_eq!(recreate_calls, 1);
         assert_eq!(result.id, "new-id");
+    }
+
+    #[test]
+    fn proc_stat_distinguishes_live_and_zombie_processes() {
+        assert!(is_proc_stat_running("1234 (lbx-init) S 1 1 1 0 -1"));
+        assert!(is_proc_stat_running("1234 (a (b) c) R 1 1 1 0 -1"));
+        assert!(!is_proc_stat_running("1234 (lbx-init) Z 1 1 1 0 -1"));
+        assert!(!is_proc_stat_running("1234 (lbx-init) X 1 1 1 0 -1"));
+        assert!(!is_proc_stat_running("malformed"));
+        assert!(is_pid_running_non_zombie(std::process::id() as i32));
+        assert!(!is_pid_running_non_zombie(i32::MAX - 1));
+    }
+
+    #[test]
+    fn wait_for_stable_container_running_waits_out_dead_init_and_stopping() {
+        let mut states = std::collections::VecDeque::from([
+            {
+                let mut c = test_container(podman::ContainerState::Running, None);
+                c.pid = Some(99999);
+                Some(c)
+            },
+            Some(test_container(podman::ContainerState::Stopping, None)),
+            Some(test_container(podman::ContainerState::Exited, None)),
+        ]);
+
+        let running = wait_for_stable_container_running_with(
+            || Ok(states.pop_front().unwrap()),
+            |_| false,
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+        )
+        .unwrap();
+        assert!(!running);
+        assert!(states.is_empty());
+
+        // Live init PID returns running immediately without extra polling.
+        let mut polls = 0;
+        let running = wait_for_stable_container_running_with(
+            || {
+                polls += 1;
+                let mut c = test_container(podman::ContainerState::Running, None);
+                c.pid = Some(4242);
+                Ok(Some(c))
+            },
+            |_| true,
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+        )
+        .unwrap();
+        assert!(running);
+        assert_eq!(polls, 1);
     }
 }

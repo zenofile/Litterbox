@@ -204,6 +204,7 @@ mod tests {
                 wayland_socket: None,
             },
             state,
+            pid: None,
         }
     }
 
