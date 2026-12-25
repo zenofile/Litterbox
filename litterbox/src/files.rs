@@ -84,13 +84,14 @@ pub fn daemon_ready_dir() -> Result<PathBuf> {
     runtime_path("ready")
 }
 
-/// Creates an empty file at `path` if it does not exist yet.
+/// Atomically creates an empty file at `path` if no entry exists there yet.
 fn ensure_file_exists(path: &Path) -> Result<()> {
-    if !path.exists() {
-        write_file(path, "")?;
+    ensure_parent_dir(path)?;
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(_) => Ok(()),
+        Err(cause) if cause.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(cause) => Err(cause).with_context(|| format!("Failed to create {path:?}")),
     }
-
-    Ok(())
 }
 
 /// Makes sure the SSH agent socket path exists so that podman has a file to
@@ -814,5 +815,90 @@ mod tests {
         );
 
         let _ = remove_file_if_exists(&path);
+    }
+
+    #[test]
+    fn ensure_file_exists_creates_missing_and_preserves_existing_file_and_socket() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-ensure-file-exists-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Creates parent dirs and an empty file when missing.
+        let regular = dir.join("nested/session.lock");
+        ensure_file_exists(&regular).unwrap();
+        assert!(regular.is_file());
+        assert_eq!(fs::read_to_string(&regular).unwrap(), "");
+
+        // Preserves existing contents and inode (even when read-only).
+        fs::write(&regular, "12345\n").unwrap();
+        let original_ino = fs::metadata(&regular).unwrap().ino();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o444)).unwrap();
+        ensure_file_exists(&regular).unwrap();
+        assert_eq!(fs::read_to_string(&regular).unwrap(), "12345\n");
+        assert_eq!(fs::metadata(&regular).unwrap().ino(), original_ino);
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Leaves an existing live Unix domain socket untouched and connectable.
+        let sock_path = dir.join("ssh/dev.sock");
+        ensure_parent_dir(&sock_path).unwrap();
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        ensure_file_exists(&sock_path).unwrap();
+        assert!(UnixStream::connect(&sock_path).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_file_exists_does_not_follow_dangling_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-ensure-file-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("outside-target");
+        let link = dir.join("dangling.sock");
+        symlink(&target, &link).unwrap();
+
+        ensure_file_exists(&link).unwrap();
+        assert!(
+            !target.exists(),
+            "ensure_file_exists must not create a file through a dangling symlink"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_file_exists_never_truncates_concurrently_created_lockfile() {
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-ensure-file-race-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let pid = Pid::from_raw(4242);
+        for iter in 0..100 {
+            let path = dir.join(format!("session-{iter}.lock"));
+            let path_for_thread = path.clone();
+
+            let handle = std::thread::spawn(move || ensure_file_exists(&path_for_thread));
+            let lock = SessionLockFile::from_path(path.clone());
+            lock.add_pid(pid).unwrap();
+            handle.join().unwrap().unwrap();
+
+            assert_eq!(lock.read_pids().unwrap(), vec![pid]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
