@@ -349,6 +349,22 @@ pub fn pipewire_socket_path() -> Result<PathBuf> {
     Ok(xdg_runtime_dir)
 }
 
+pub fn pulse_socket_path() -> Result<PathBuf> {
+    let mut xdg_runtime_dir = env::xdg_runtime_dir()?;
+    xdg_runtime_dir.push("pulse");
+    xdg_runtime_dir.push("native");
+
+    Ok(xdg_runtime_dir)
+}
+
+/// Returns `true` if `path` exists (following symlinks) and refers to a Unix
+/// domain socket. Rejects missing paths, directories, regular files, and other
+/// non-socket entries.
+pub fn is_unix_socket(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
+}
+
 pub fn ensure_parent_dir(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1091,6 +1107,39 @@ mod tests {
 
             assert_eq!(lock.read_pids().unwrap(), vec![pid]);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pulse_socket_path_uses_xdg_runtime_dir_and_is_unix_socket_validates_type() {
+        use crate::env::test_env::EnvGuard;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-pulse-socket-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("pulse")).unwrap();
+
+        let _env = EnvGuard::set(&[("XDG_RUNTIME_DIR", Some(dir.to_str().unwrap()))]);
+        let expected = dir.join("pulse/native");
+        assert_eq!(pulse_socket_path().unwrap(), expected);
+        assert!(!is_unix_socket(&expected));
+
+        // Regular files and directories are rejected.
+        assert!(!is_unix_socket(&dir.join("pulse")));
+        fs::write(&expected, b"not a socket").unwrap();
+        assert!(!is_unix_socket(&expected));
+        fs::remove_file(&expected).unwrap();
+
+        // A real Unix domain socket and a symlink to it are accepted.
+        let _listener = UnixListener::bind(&expected).unwrap();
+        let sock_link = dir.join("pulse-link");
+        std::os::unix::fs::symlink(&expected, &sock_link).unwrap();
+        assert!(is_unix_socket(&expected));
+        assert!(is_unix_socket(&sock_link));
 
         let _ = fs::remove_dir_all(&dir);
     }

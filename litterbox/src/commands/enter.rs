@@ -1,6 +1,6 @@
 use crate::{
     daemon, env,
-    files::SessionLockFile,
+    files::{self, SessionLockFile},
     mounts,
     podman::{self, Container, ExecOptions},
     settings::LitterboxSettings,
@@ -306,6 +306,7 @@ struct ReconcileChecks {
     lbx_init_matches: bool,
     wayland_action: wayland::Action,
     wayland_env_error: Option<String>,
+    pulse_socket_matches: bool,
 }
 
 /// Returns `true` when Wayland socket reconciliation applies to `container`.
@@ -368,10 +369,19 @@ fn reconcile_container(
                 container.labels.wayland_socket_path(),
                 current_wayland.as_deref(),
                 container.is_running(),
-                wayland::is_unix_socket,
+                files::is_unix_socket,
             );
             (action, env_err)
         };
+
+    let pulse_socket_matches = if settings.as_ref().is_some_and(|s| s.expose_pipewire) {
+        let current_pulse = podman::resolve_pulse_socket();
+        container
+            .labels
+            .matches_pulse_socket(current_pulse.as_deref())
+    } else {
+        true
+    };
 
     reconcile_container_with(
         lbx_name,
@@ -382,6 +392,7 @@ fn reconcile_container(
             lbx_init_matches,
             wayland_action,
             wayland_env_error,
+            pulse_socket_matches,
         },
         |current, settings| {
             // Defer `sudo mount --make-rshared` until we know recreation will
@@ -411,6 +422,8 @@ where
 {
     let settings_changed = settings.is_some_and(|s| !container.labels.matches_settings(s));
     let lbx_init_changed = !checks.lbx_init_matches;
+    let pulse_socket_changed =
+        settings.is_some_and(|s| s.expose_pipewire) && !checks.pulse_socket_matches;
     let wayland_action = if should_check_wayland(settings, &container) {
         checks.wayland_action
     } else {
@@ -435,6 +448,13 @@ where
             warn!(
                 "The Wayland socket for '{lbx_name}' changed, but the container is running. \
                  Graphical applications will only be able to connect once the container is \
+                 stopped and entered again."
+            );
+        }
+        if pulse_socket_changed {
+            warn!(
+                "The PulseAudio socket for '{lbx_name}' changed, but the container is running. \
+                 PulseAudio applications will only pick up the change once the container is \
                  stopped and entered again."
             );
         }
@@ -473,6 +493,13 @@ where
             "Wayland socket changed"
         } else {
             "Wayland socket not recorded"
+        });
+    }
+    if pulse_socket_changed {
+        reasons.push(if container.labels.pulse_socket.is_some() {
+            "PulseAudio socket changed"
+        } else {
+            "PulseAudio socket available"
         });
     }
 
@@ -753,6 +780,7 @@ mod tests {
                 shared: None,
                 lbx_init: None,
                 wayland_socket: None,
+                pulse_socket: None,
             },
             state,
             pid: None,
@@ -769,6 +797,7 @@ mod tests {
             lbx_init_matches,
             wayland_action,
             wayland_env_error: None,
+            pulse_socket_matches: true,
         }
     }
 
@@ -920,6 +949,7 @@ mod tests {
                     "/run/user/1000/wayland-0",
                 )),
                 wayland_env_error: Some("'bus' is reserved".into()),
+                pulse_socket_matches: true,
             },
             |_, _| panic!("should not recreate when WAYLAND_DISPLAY is invalid"),
         )
@@ -1037,6 +1067,92 @@ mod tests {
 
         assert_eq!(recreate_calls, 1);
         assert_eq!(result.id, "new-id");
+    }
+
+    #[test]
+    fn reconcile_recreates_stopped_container_when_pulse_socket_changed() {
+        let mut settings = test_settings();
+        settings.expose_pipewire = true;
+        let container = test_container(podman::ContainerState::Exited, Some(&settings));
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            ReconcileChecks {
+                pulse_socket_matches: false,
+                ..checks(false, true, wayland::Action::Nothing)
+            },
+            |current, _| {
+                recreate_calls += 1;
+                let mut updated = current.clone();
+                updated.id = "pulse-id".into();
+                Ok(updated)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 1);
+        assert_eq!(result.id, "pulse-id");
+    }
+
+    #[test]
+    fn reconcile_skips_recreate_when_running_and_pulse_socket_changed() {
+        let mut settings = test_settings();
+        settings.expose_pipewire = true;
+        let container = test_container(podman::ContainerState::Running, Some(&settings));
+        let mut recreate_calls = 0;
+
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&settings),
+            ReconcileChecks {
+                pulse_socket_matches: false,
+                ..checks(false, true, wayland::Action::Nothing)
+            },
+            |current, _| {
+                recreate_calls += 1;
+                Ok(current.clone())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(recreate_calls, 0);
+        assert_eq!(result.id, "old-id");
+    }
+
+    #[test]
+    fn reconcile_ignores_pulse_socket_when_pipewire_disabled_or_settings_missing() {
+        let disabled = test_settings();
+        let container = test_container(podman::ContainerState::Exited, Some(&disabled));
+        let result = reconcile_container_with(
+            "agent",
+            container,
+            Some(&disabled),
+            ReconcileChecks {
+                pulse_socket_matches: false,
+                ..checks(false, true, wayland::Action::Nothing)
+            },
+            |_, _| panic!("should not recreate for PulseAudio when expose_pipewire is false"),
+        )
+        .unwrap();
+        assert_eq!(result.id, "old-id");
+
+        let unlabeled = test_container(podman::ContainerState::Exited, None);
+        let result = reconcile_container_with(
+            "agent",
+            unlabeled,
+            None,
+            ReconcileChecks {
+                pulse_socket_matches: false,
+                ..checks(false, true, wayland::Action::Nothing)
+            },
+            |_, _| panic!("should not recreate for PulseAudio when settings are missing"),
+        )
+        .unwrap();
+        assert_eq!(result.id, "old-id");
     }
 
     #[test]

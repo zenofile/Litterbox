@@ -83,7 +83,7 @@ feature entirely, and headless hosts ignore it with a warning. See
 - Litterbox uses Dockerfile templates to build images
 - Images are tagged with `work.litterbox.name` label for discovery
 - Each Litterbox has both an image and a container
-- Containers record `work.litterbox.settings` (settings fingerprint), `work.litterbox.lbx_init` (host `lbx-init` path, with `podman inspect` fallback for legacy containers), and `work.litterbox.wayland_socket` (host Wayland socket path when `expose_wayland` is enabled); if settings change (via `litterbox settings` or editing `definitions/{name}.ron`), `lbx-init` moves to another directory, or the host Wayland socket changes or is not yet recorded in a Wayland session (for example, `wayland-0` to `wayland-1`), a stopped container is committed and recreated automatically
+- Containers record `work.litterbox.settings` (settings fingerprint), `work.litterbox.lbx_init` (host `lbx-init` path, with `podman inspect` fallback for legacy containers), `work.litterbox.wayland_socket` (host Wayland socket path when `expose_wayland` is enabled), and `work.litterbox.pulse_socket` (host PulseAudio compatibility socket path when `expose_pipewire` is enabled and `$XDG_RUNTIME_DIR/pulse/native` exists); if settings change (via `litterbox settings` or editing `definitions/{name}.ron`), `lbx-init` moves to another directory, the host Wayland socket changes or is not yet recorded in a Wayland session (for example, `wayland-0` to `wayland-1`), or the host PulseAudio compatibility socket appears, disappears, or changes, a stopped container is committed and recreated automatically
 
 **Starting:**
 
@@ -108,8 +108,8 @@ The isolation model restricts what the container can access:
 - Dynamically mounted projects → `/home/user/shared/{project}` (read-write)
 - `/lbx-init` (binary, read-only) → Container entrypoint
 - `/session.lock` (host's session lock, read-only) → Used for waiting
-- `/tmp/ssh-agent.sock` → SSH agent socket for key access
-- `/tmp/pipewire-0` (optional) → PipeWire socket for audio
+- `/run/user/{uid}/ssh-agent.sock` → SSH agent socket for key access
+- `/run/user/{uid}/pipewire-0` (optional) → PipeWire socket for audio, plus `/run/user/{uid}/pulse/native` (with `PULSE_SERVER`) when `$XDG_RUNTIME_DIR/pulse/native` is available on the host
 - `/run/user/{uid}/bus` (optional, controlled by `expose_dbus_open_uri`) → Filtered private session D-Bus socket
 - Wayland socket (optional, controlled by `expose_wayland` in `definitions/{name}.ron`) → Host's Wayland display (`$WAYLAND_DISPLAY`, relative to `$XDG_RUNTIME_DIR` unless absolute, mounted by basename inside the container's `$XDG_RUNTIME_DIR`)
 

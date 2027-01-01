@@ -134,6 +134,7 @@ mod tests {
                 shared: None,
                 lbx_init: None,
                 wayland_socket: None,
+                pulse_socket: None,
             },
             state,
             pid: None,

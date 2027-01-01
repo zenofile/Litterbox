@@ -7,12 +7,14 @@ use clap::Args;
 use log::{debug, info, warn};
 use nix::{
     errno::Errno,
+    fcntl::{OFlag, open, openat},
     sys::{
         prctl::set_child_subreaper,
         signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
+        stat::{Mode, fchmod},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
-    unistd::{Gid, Pid, Uid, chown, setgid, setuid},
+    unistd::{Gid, Pid, Uid, fchown, setgid, setuid},
 };
 use shared::entrypoint::{
     CONTAINER_HOME, CONTAINER_ROOT_HOME, CommonEntrypointOptions, EntrypointArgs, LBX_INIT_PATH,
@@ -169,10 +171,34 @@ fn shadow_su_binaries_in(primary_dir: &Path, extra_dirs: &[&Path], target: &Path
     Ok(())
 }
 
+/// Set ownership (`uid:gid`) on `$XDG_RUNTIME_DIR` and, when present, on its
+/// `pulse` subdirectory (`0700`) without following symlinks.
+///
+/// Podman creates `$XDG_RUNTIME_DIR` and intermediate mount-point directories
+/// (such as `$XDG_RUNTIME_DIR/pulse` for `pulse/native`) owned by `root:root`
+/// with mode `0755`, which `libpulse` rejects when locating its runtime dir.
+fn prepare_runtime_dir(xdg_runtime_dir: &Path, uid: Uid, gid: Gid) -> Result<()> {
+    let dir_flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let rt_fd = open(xdg_runtime_dir, dir_flags, Mode::empty())
+        .with_context(|| format!("Failed to open {}", xdg_runtime_dir.display()))?;
+    fchown(&rt_fd, Some(uid), Some(gid)).context("Failed to set owner of $XDG_RUNTIME_DIR")?;
+
+    match openat(&rt_fd, "pulse", dir_flags, Mode::empty()) {
+        Ok(pulse_fd) => {
+            fchown(&pulse_fd, Some(uid), Some(gid))
+                .context("Failed to set owner of $XDG_RUNTIME_DIR/pulse")?;
+            fchmod(&pulse_fd, Mode::S_IRWXU)
+                .context("Failed to set permissions of $XDG_RUNTIME_DIR/pulse")?;
+            Ok(())
+        }
+        Err(Errno::ENOENT | Errno::ENOTDIR | Errno::ELOOP) => Ok(()),
+        Err(err) => Err(err).context("Failed to open $XDG_RUNTIME_DIR/pulse"),
+    }
+}
+
 fn prepare_privileges(uid: Uid, gid: Gid, keep_root: bool) -> Result<()> {
     let xdg_runtime_dir = env::xdg_runtime_dir().context("$XDG_RUNTIME_DIR is not set")?;
-    chown(&xdg_runtime_dir, Some(uid), Some(gid))
-        .context("Failed to set owner of $XDG_RUNTIME_DIR")?;
+    prepare_runtime_dir(&xdg_runtime_dir, uid, gid)?;
 
     if !keep_root {
         let extra_dirs: Vec<&Path> = EXTRA_SU_BIN_DIRS.iter().map(Path::new).collect();
@@ -870,5 +896,58 @@ mod tests {
 
         let status = parent.wait().expect("parent should exit after SIGTERM");
         assert!(!status.success());
+    }
+
+    #[test]
+    fn prepare_runtime_dir_updates_pulse_dir_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "lbx-init-runtime-subdir-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let rt_dir = dir.join("rt");
+        fs::create_dir_all(&rt_dir).unwrap();
+
+        let uid = nix::unistd::getuid();
+        let gid = nix::unistd::getgid();
+
+        // Missing `pulse` directory is a no-op.
+        prepare_runtime_dir(&rt_dir, uid, gid).unwrap();
+
+        // Regular file at `pulse` is skipped.
+        let pulse_path = rt_dir.join("pulse");
+        fs::write(&pulse_path, b"x").unwrap();
+        prepare_runtime_dir(&rt_dir, uid, gid).unwrap();
+        fs::remove_file(&pulse_path).unwrap();
+
+        // Symlink at `pulse` is never followed.
+        let outside = dir.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&outside, &pulse_path).unwrap();
+        prepare_runtime_dir(&rt_dir, uid, gid).unwrap();
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        fs::remove_file(&pulse_path).unwrap();
+
+        // Real `pulse` directory gets 0700 permissions.
+        fs::create_dir(&pulse_path).unwrap();
+        fs::set_permissions(&pulse_path, fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_runtime_dir(&rt_dir, uid, gid).unwrap();
+        assert_eq!(
+            fs::metadata(&pulse_path).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Symlinked $XDG_RUNTIME_DIR itself is rejected.
+        let rt_link = dir.join("rt-link");
+        symlink(&rt_dir, &rt_link).unwrap();
+        assert!(prepare_runtime_dir(&rt_link, uid, gid).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

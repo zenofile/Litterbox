@@ -7,26 +7,19 @@
 //! recreate a stopped container when the session's socket changes.
 
 use anyhow::{Context, Result, bail, ensure};
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use crate::env;
+use crate::files::is_unix_socket;
 
 /// Names inside the container's runtime directory (`$XDG_RUNTIME_DIR`) that are
 /// mounted for other purposes and must not be shadowed by the Wayland socket.
-const RESERVED_NAMES: &[&str] = &["ssh-agent.sock", "pipewire-0", "bus"];
+const RESERVED_NAMES: &[&str] = &["ssh-agent.sock", "pipewire-0", "pulse", "bus"];
 
 /// Returns `true` if `name` is reserved for another Litterbox runtime socket
 /// inside `$XDG_RUNTIME_DIR`.
 fn is_reserved_name(name: &str) -> bool {
     RESERVED_NAMES.contains(&name)
-}
-
-/// Returns `true` if `path` exists (following symlinks) and refers to a Unix
-/// domain socket. Rejects missing paths, directories, regular files, and other
-/// non-socket entries so they can never be bind-mounted as a Wayland display.
-pub fn is_unix_socket(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 /// The host's Wayland socket and the file name it gets inside the container's
@@ -285,37 +278,6 @@ mod tests {
     }
 
     #[test]
-    fn is_unix_socket_accepts_sockets_and_symlinks_but_rejects_files_and_dirs() {
-        use std::os::unix::net::UnixListener;
-
-        let dir = std::env::temp_dir().join(format!(
-            "litterbox-wayland-socket-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let sock_path = dir.join("wayland-0");
-        let _listener = UnixListener::bind(&sock_path).unwrap();
-        let sock_link = dir.join("wayland-link");
-        std::os::unix::fs::symlink(&sock_path, &sock_link).unwrap();
-
-        let regular_file = dir.join("not-a-socket");
-        std::fs::write(&regular_file, b"hello").unwrap();
-        let subdir = dir.join("subdir");
-        std::fs::create_dir(&subdir).unwrap();
-        let missing = dir.join("missing");
-
-        assert!(is_unix_socket(&sock_path));
-        assert!(is_unix_socket(&sock_link));
-        assert!(!is_unix_socket(&regular_file));
-        assert!(!is_unix_socket(&subdir));
-        assert!(!is_unix_socket(&missing));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn from_env_propagates_invalid_runtime_dir_and_allows_absolute_without_it() {
         use crate::env::test_env::EnvGuard;
 
@@ -363,7 +325,14 @@ mod tests {
 
     #[test]
     fn rejects_reserved_runtime_socket_names() {
-        for reserved in ["ssh-agent.sock", "pipewire-0", "bus", "/tmp/bus"] {
+        for reserved in [
+            "ssh-agent.sock",
+            "pipewire-0",
+            "pulse",
+            "/tmp/pulse",
+            "bus",
+            "/tmp/bus",
+        ] {
             let err = WaylandSocket::resolve(host_rt(), reserved).unwrap_err();
             assert!(
                 err.to_string().contains("reserved"),

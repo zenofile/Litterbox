@@ -18,7 +18,7 @@ use crate::{
     env, files, mounts,
     settings::LitterboxSettings,
     utils::{extract_stdout, trace_arguments},
-    wayland::{self, WaylandSocket},
+    wayland::WaylandSocket,
 };
 
 const LABEL_NAME: &str = "work.litterbox.name";
@@ -26,6 +26,7 @@ const LABEL_SETTINGS: &str = "work.litterbox.settings";
 const LABEL_SHARED: &str = "work.litterbox.shared";
 const LABEL_LBX_INIT: &str = "work.litterbox.lbx_init";
 const LABEL_WAYLAND_SOCKET: &str = "work.litterbox.wayland_socket";
+const LABEL_PULSE_SOCKET: &str = "work.litterbox.pulse_socket";
 
 /// Value of `work.litterbox.shared` when the shared mount has slave propagation enabled.
 const SHARED_MOUNT_READY: &str = "ready";
@@ -91,6 +92,11 @@ pub struct ContainerLabels {
     /// Host path of the Wayland socket bind-mounted into the container.
     #[serde(rename = "work.litterbox.wayland_socket", default)]
     pub wayland_socket: Option<String>,
+
+    /// Host path of the PulseAudio compatibility socket (`pulse/native`)
+    /// bind-mounted into the container when `expose_pipewire` is enabled.
+    #[serde(rename = "work.litterbox.pulse_socket", default)]
+    pub pulse_socket: Option<String>,
 }
 
 impl ContainerLabels {
@@ -117,6 +123,21 @@ impl ContainerLabels {
 
     pub fn wayland_socket_path(&self) -> Option<&Path> {
         self.wayland_socket.as_deref().map(Path::new)
+    }
+
+    pub fn pulse_socket_path(&self) -> Option<&Path> {
+        self.pulse_socket
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(Path::new)
+    }
+
+    pub fn matches_pulse_socket(&self, expected: Option<&Path>) -> bool {
+        match (self.pulse_socket_path(), expected) {
+            (Some(recorded), Some(expected)) => paths_match(recorded, expected),
+            (None, None) => true,
+            _ => false,
+        }
     }
 }
 
@@ -387,6 +408,40 @@ pub fn get_image(lbx_name: &str) -> Result<Option<Image>> {
     take_unique(images, "images", lbx_name)
 }
 
+/// Returns the host's PulseAudio compatibility socket (`$XDG_RUNTIME_DIR/pulse/native`)
+/// if it exists as a mountable Unix domain socket.
+pub fn resolve_pulse_socket() -> Option<PathBuf> {
+    resolve_pulse_socket_with(files::pulse_socket_path(), files::is_unix_socket)
+}
+
+fn resolve_pulse_socket_with(
+    path: Result<PathBuf>,
+    is_socket: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let path = path.ok()?;
+    if !is_socket(&path) {
+        debug!(
+            "PulseAudio socket {} not found or not a Unix socket; skipping PulseAudio compatibility mount",
+            path.display()
+        );
+        return None;
+    }
+    let Some(path_str) = path.to_str() else {
+        warn!(
+            "PulseAudio socket path '{}' is not valid UTF-8; skipping PulseAudio compatibility mount",
+            path.display()
+        );
+        return None;
+    };
+    if path_str.contains(':') || path_str.chars().any(char::is_control) {
+        warn!(
+            "PulseAudio socket path '{path_str}' cannot be bind-mounted; skipping PulseAudio compatibility mount"
+        );
+        return None;
+    }
+    Some(path)
+}
+
 /// Validated host-side inputs required to create a container.
 #[derive(Debug)]
 struct ContainerPrerequisites {
@@ -435,7 +490,7 @@ pub fn has_usable_wayland_socket(recorded_wayland: Option<&Path>) -> bool {
         "",
         WaylandSocket::from_env(),
         recorded_wayland,
-        wayland::is_unix_socket,
+        files::is_unix_socket,
     )
     .is_ok()
 }
@@ -458,7 +513,7 @@ fn resolve_container_prerequisites(
         |path| path.is_file(),
         WaylandSocket::from_env,
         recorded_wayland,
-        wayland::is_unix_socket,
+        files::is_unix_socket,
     )
 }
 
@@ -580,6 +635,10 @@ fn create_container_with_prerequisites(
         .expose_pipewire
         .then(files::pipewire_socket_path)
         .transpose()?;
+    let pulse_socket = settings
+        .expose_pipewire
+        .then(resolve_pulse_socket)
+        .flatten();
     let dbus_url_opening = settings.dbus_url_opening_enabled();
     let dbus_socket = dbus_url_opening
         .then(|| files::dbus_sock_path(lbx_name))
@@ -623,6 +682,11 @@ fn create_container_with_prerequisites(
             "--label",
             &format!("{LABEL_WAYLAND_SOCKET}={host_path_str}"),
         ]);
+    }
+    if let Some(ref pulse_socket) = pulse_socket
+        && let Some(host_path_str) = pulse_socket.to_str()
+    {
+        cmd.args(["--label", &format!("{LABEL_PULSE_SOCKET}={host_path_str}")]);
     }
     cmd.args([
         "--label",
@@ -685,9 +749,12 @@ fn create_container_with_prerequisites(
         &mut cmd,
         settings,
         &rt_dir,
-        prereqs.wayland.as_ref(),
-        pipewire_socket.as_deref(),
-        dbus_socket.as_deref(),
+        RuntimeSockets {
+            wayland: prereqs.wayland.as_ref(),
+            pipewire: pipewire_socket.as_deref(),
+            pulse: pulse_socket.as_deref(),
+            dbus: dbus_socket.as_deref(),
+        },
         &prereqs.custom_podman_args,
     );
 
@@ -700,28 +767,47 @@ fn create_container_with_prerequisites(
     Ok(())
 }
 
+#[derive(Default)]
+struct RuntimeSockets<'a> {
+    wayland: Option<&'a WaylandSocket>,
+    pipewire: Option<&'a Path>,
+    pulse: Option<&'a Path>,
+    dbus: Option<&'a Path>,
+}
+
 fn append_settings_args(
     cmd: &mut Command,
     settings: &LitterboxSettings,
     rt_dir: &Path,
-    wayland: Option<&WaylandSocket>,
-    pipewire_socket: Option<&Path>,
-    dbus_socket: Option<&Path>,
+    sockets: RuntimeSockets<'_>,
     custom_podman_args: &[String],
 ) {
-    if let Some(socket) = wayland {
+    if let Some(socket) = sockets.wayland {
         debug!("Appending Wayland socket args");
         cmd.args(["--env", "XDG_SESSION_TYPE=wayland"]);
         cmd.args(["--env", &socket.env_arg()]);
         push_volume(cmd, &socket.host_path, socket.container_path(rt_dir), None);
     }
 
-    if let Some(socket) = pipewire_socket {
+    if let Some(socket) = sockets.pipewire {
         debug!("Appending PipeWire socket args");
         push_volume(cmd, socket, rt_dir.join("pipewire-0"), None);
     }
 
-    if let Some(socket) = dbus_socket {
+    if let Some(socket) = sockets.pulse {
+        debug!("Appending PulseAudio compatibility socket args");
+        let container_pulse_socket = rt_dir.join("pulse/native");
+        cmd.args([
+            "--env",
+            &format!(
+                "PULSE_SERVER=unix:{}",
+                container_pulse_socket.to_string_lossy()
+            ),
+        ]);
+        push_volume(cmd, socket, container_pulse_socket, None);
+    }
+
+    if let Some(socket) = sockets.dbus {
         debug!("Appending filtered session D-Bus proxy args");
         cmd.args([
             "--env",
@@ -976,6 +1062,7 @@ mod tests {
             shared: None,
             lbx_init: None,
             wayland_socket: None,
+            pulse_socket: None,
         };
         assert!(!legacy.is_shared_configured());
         assert!(!legacy.is_shared_ready());
@@ -986,6 +1073,7 @@ mod tests {
             shared: Some(SHARED_MOUNT_CONFIGURED.into()),
             lbx_init: None,
             wayland_socket: None,
+            pulse_socket: None,
         };
         assert!(configured.is_shared_configured());
         assert!(!configured.is_shared_ready());
@@ -996,6 +1084,7 @@ mod tests {
             shared: Some(SHARED_MOUNT_READY.into()),
             lbx_init: None,
             wayland_socket: None,
+            pulse_socket: None,
         };
         assert!(ready.is_shared_configured());
         assert!(ready.is_shared_ready());
@@ -1031,9 +1120,12 @@ mod tests {
             &mut cmd,
             &settings,
             Path::new("/run/user/1000"),
-            Some(&wayland),
-            Some(Path::new("/host/pipewire-0")),
-            Some(Path::new("/host/dbus.sock")),
+            RuntimeSockets {
+                wayland: Some(&wayland),
+                pipewire: Some(Path::new("/host/pipewire-0")),
+                pulse: Some(Path::new("/host/pulse/native")),
+                dbus: Some(Path::new("/host/dbus.sock")),
+            },
             &custom_args,
         );
 
@@ -1049,6 +1141,10 @@ mod tests {
                 OsStr::new("/host/wayland-0:/run/user/1000/wayland-0"),
                 OsStr::new("--volume"),
                 OsStr::new("/host/pipewire-0:/run/user/1000/pipewire-0"),
+                OsStr::new("--env"),
+                OsStr::new("PULSE_SERVER=unix:/run/user/1000/pulse/native"),
+                OsStr::new("--volume"),
+                OsStr::new("/host/pulse/native:/run/user/1000/pulse/native"),
                 OsStr::new("--env"),
                 OsStr::new("DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"),
                 OsStr::new("--volume"),
@@ -1225,6 +1321,7 @@ mod tests {
                 shared: None,
                 lbx_init: None,
                 wayland_socket: None,
+                pulse_socket: None,
             },
             state: ContainerState::Running,
             pid: None,
@@ -1259,9 +1356,7 @@ mod tests {
             &mut cmd,
             &settings,
             Path::new("/run/user/1000"),
-            None,
-            None,
-            None,
+            RuntimeSockets::default(),
             &[],
         );
 
@@ -1497,6 +1592,7 @@ mod tests {
                 shared: None,
                 lbx_init: lbx_init.map(str::to_string),
                 wayland_socket: None,
+                pulse_socket: None,
             },
             state: ContainerState::Exited,
             pid: None,
@@ -1599,9 +1695,10 @@ mod tests {
             &mut cmd,
             &settings,
             Path::new("/run/user/1000"),
-            Some(&wayland),
-            None,
-            None,
+            RuntimeSockets {
+                wayland: Some(&wayland),
+                ..RuntimeSockets::default()
+            },
             &[],
         );
 
@@ -1636,5 +1733,106 @@ mod tests {
         let without_label: ContainerLabels =
             serde_json::from_str(r#"{"work.litterbox.name": "dev"}"#).unwrap();
         assert_eq!(without_label.wayland_socket, None);
+        assert_eq!(without_label.pulse_socket, None);
+    }
+
+    #[test]
+    fn append_settings_args_omits_pulse_when_absent_on_host() {
+        let settings = LitterboxSettings {
+            version: 2,
+            support_ping: false,
+            support_tuntap: false,
+            packet_forwarding: false,
+            expose_pipewire: true,
+            expose_wayland: false,
+            keep_groups: false,
+            enable_kvm: false,
+            expose_kfd: false,
+            unconfine_seccomp: false,
+            unconfine_landlock: false,
+            shm_size_gb: None,
+            network_mode: NetworkMode::Pasta,
+            custom_podman_args: None,
+            confirm_command: None,
+            expose_dbus_open_uri: false,
+        };
+        let mut cmd = Command::new("podman");
+        append_settings_args(
+            &mut cmd,
+            &settings,
+            Path::new("/run/user/1000"),
+            RuntimeSockets {
+                pipewire: Some(Path::new("/host/pipewire-0")),
+                ..RuntimeSockets::default()
+            },
+            &[],
+        );
+
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("--volume"),
+                OsStr::new("/host/pipewire-0:/run/user/1000/pipewire-0"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_pulse_socket_validates_availability_and_path() {
+        let valid = PathBuf::from("/run/user/1000/pulse/native");
+        assert_eq!(
+            resolve_pulse_socket_with(Ok(valid.clone()), |_| true),
+            Some(valid.clone())
+        );
+        assert_eq!(resolve_pulse_socket_with(Ok(valid), |_| false), None);
+        assert_eq!(
+            resolve_pulse_socket_with(Err(anyhow!("no runtime dir")), |_| true),
+            None
+        );
+        assert_eq!(
+            resolve_pulse_socket_with(Ok(PathBuf::from("/run/us:er/pulse/native")), |_| true),
+            None
+        );
+        assert_eq!(
+            resolve_pulse_socket_with(Ok(PathBuf::from("/run/user\n/pulse/native")), |_| true),
+            None
+        );
+    }
+
+    #[test]
+    fn container_labels_deserializes_and_matches_pulse_socket() {
+        let with_label: ContainerLabels = serde_json::from_str(
+            r#"{
+                "work.litterbox.name": "dev",
+                "work.litterbox.pulse_socket": "/run/user/1000/pulse/native"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            with_label.pulse_socket_path(),
+            Some(Path::new("/run/user/1000/pulse/native"))
+        );
+        assert!(with_label.matches_pulse_socket(Some(Path::new("/run/user/1000/pulse/native"))));
+        assert!(!with_label.matches_pulse_socket(None));
+        assert!(!with_label.matches_pulse_socket(Some(Path::new("/run/user/1001/pulse/native"))));
+
+        let without_label: ContainerLabels =
+            serde_json::from_str(r#"{"work.litterbox.name": "dev"}"#).unwrap();
+        assert!(without_label.matches_pulse_socket(None));
+        assert!(
+            !without_label.matches_pulse_socket(Some(Path::new("/run/user/1000/pulse/native")))
+        );
+
+        let empty_label: ContainerLabels = serde_json::from_str(
+            r#"{
+                "work.litterbox.name": "dev",
+                "work.litterbox.pulse_socket": ""
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(empty_label.pulse_socket_path(), None);
+        assert!(empty_label.matches_pulse_socket(None));
+        assert!(!empty_label.matches_pulse_socket(Some(Path::new("/run/user/1000/pulse/native"))));
     }
 }

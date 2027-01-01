@@ -31,10 +31,11 @@ enum ApplyOutcome {
     Recreated,
 }
 
-struct WaylandEnv<'a> {
-    current: Option<&'a Path>,
-    is_available: fn(&Path) -> bool,
-    has_usable: fn(Option<&Path>) -> bool,
+struct SocketEnv<'a> {
+    wayland_current: Option<&'a Path>,
+    wayland_is_available: fn(&Path) -> bool,
+    wayland_has_usable: fn(Option<&Path>) -> bool,
+    pulse_current: Option<&'a Path>,
 }
 
 impl Command {
@@ -84,15 +85,22 @@ impl Command {
             None
         };
 
+        let current_pulse = if container.is_some() && updated.expose_pipewire {
+            podman::resolve_pulse_socket()
+        } else {
+            None
+        };
+
         apply_updated_settings_with(
             lbx_name,
             existing.as_ref(),
             &updated,
             container.as_ref(),
-            WaylandEnv {
-                current: current_wayland.as_deref(),
-                is_available: wayland::is_unix_socket,
-                has_usable: podman::has_usable_wayland_socket,
+            SocketEnv {
+                wayland_current: current_wayland.as_deref(),
+                wayland_is_available: files::is_unix_socket,
+                wayland_has_usable: podman::has_usable_wayland_socket,
+                pulse_current: current_pulse.as_deref(),
             },
             |container| podman::lbx_init_mount_matches(container, &expected_lbx_init),
             |container, settings, recorded_wayland| {
@@ -110,7 +118,7 @@ fn apply_updated_settings_with<I, R>(
     existing: Option<&LitterboxSettings>,
     updated: &LitterboxSettings,
     container: Option<&Container>,
-    wayland_env: WaylandEnv<'_>,
+    socket_env: SocketEnv<'_>,
     inspect_lbx_init: I,
     recreate: R,
 ) -> Result<ApplyOutcome>
@@ -129,15 +137,21 @@ where
         && matches!(
             wayland::decide(
                 recorded_wayland,
-                wayland_env.current,
+                socket_env.wayland_current,
                 container.is_running(),
-                wayland_env.is_available,
+                socket_env.wayland_is_available,
             ),
             wayland::Action::Recreate | wayland::Action::WarnRunning
         );
+    let pulse_changed = updated.expose_pipewire
+        && !container
+            .labels
+            .matches_pulse_socket(socket_env.pulse_current);
 
-    let needs_recreate =
-        !container.labels.matches_settings(updated) || !lbx_init_matches || wayland_changed;
+    let needs_recreate = !container.labels.matches_settings(updated)
+        || !lbx_init_matches
+        || wayland_changed
+        || pulse_changed;
 
     if !needs_recreate {
         if container.is_running()
@@ -162,7 +176,7 @@ where
         return Ok(ApplyOutcome::DeferredWhileRunning);
     }
 
-    if updated.expose_wayland && !(wayland_env.has_usable)(recorded_wayland) {
+    if updated.expose_wayland && !(socket_env.wayland_has_usable)(recorded_wayland) {
         warn!(
             "Settings saved for '{lbx_name}', but no active Wayland socket is available in this \
              session. The container will be recreated with the new settings the next time you \
@@ -202,17 +216,19 @@ mod tests {
                 shared: None,
                 lbx_init: Some("/usr/local/bin/lbx-init".into()),
                 wayland_socket: None,
+                pulse_socket: None,
             },
             state,
             pid: None,
         }
     }
 
-    fn no_wayland() -> WaylandEnv<'static> {
-        WaylandEnv {
-            current: None,
-            is_available: |_| false,
-            has_usable: |_| false,
+    fn no_sockets() -> SocketEnv<'static> {
+        SocketEnv {
+            wayland_current: None,
+            wayland_is_available: |_| false,
+            wayland_has_usable: |_| false,
+            pulse_current: None,
         }
     }
 
@@ -235,7 +251,7 @@ mod tests {
             None,
             &updated,
             None,
-            no_wayland(),
+            no_sockets(),
             |_| panic!("should not inspect mounts without container"),
             |_, _, _| panic!("should not recreate without container"),
         )
@@ -256,7 +272,7 @@ mod tests {
             Some(&existing),
             &updated,
             Some(&container),
-            no_wayland(),
+            no_sockets(),
             |_| Ok(true),
             |_, settings, _| {
                 recreated = true;
@@ -281,7 +297,7 @@ mod tests {
             Some(&settings),
             &settings,
             Some(&container),
-            no_wayland(),
+            no_sockets(),
             |_| Ok(false),
             |_, _, _| {
                 recreated = true;
@@ -305,7 +321,7 @@ mod tests {
             Some(&existing),
             &updated,
             Some(&container),
-            no_wayland(),
+            no_sockets(),
             |_| Ok(true),
             |_, _, _| panic!("should not recreate a running container"),
         )
@@ -326,7 +342,7 @@ mod tests {
             Some(&existing),
             &updated,
             Some(&container),
-            no_wayland(),
+            no_sockets(),
             |_| Ok(true),
             |_, _, _| panic!("confirm_command change should not trigger container recreation"),
         )
@@ -349,7 +365,7 @@ mod tests {
             Some(&existing),
             &updated,
             Some(&container),
-            no_wayland(),
+            no_sockets(),
             |_| Ok(true),
             |_, _, _| panic!("should defer recreation when Wayland socket is unavailable"),
         )
@@ -371,10 +387,11 @@ mod tests {
             Some(&settings),
             &settings,
             Some(&container),
-            WaylandEnv {
-                current: Some(Path::new("/run/user/1000/wayland-1")),
-                is_available: |p| p == Path::new("/run/user/1000/wayland-1"),
-                has_usable: |_| true,
+            SocketEnv {
+                wayland_current: Some(Path::new("/run/user/1000/wayland-1")),
+                wayland_is_available: |p| p == Path::new("/run/user/1000/wayland-1"),
+                wayland_has_usable: |_| true,
+                pulse_current: None,
             },
             |_| Ok(true),
             |_, _, recorded| {
@@ -401,10 +418,11 @@ mod tests {
             Some(&settings),
             &settings,
             Some(&container),
-            WaylandEnv {
-                current: Some(Path::new("/run/user/1000/wayland-1")),
-                is_available: |p| p == Path::new("/run/user/1000/wayland-1"),
-                has_usable: |_| true,
+            SocketEnv {
+                wayland_current: Some(Path::new("/run/user/1000/wayland-1")),
+                wayland_is_available: |p| p == Path::new("/run/user/1000/wayland-1"),
+                wayland_has_usable: |_| true,
+                pulse_current: None,
             },
             |_| Ok(true),
             |_, _, recorded| {
@@ -425,7 +443,7 @@ mod tests {
             Some(&settings),
             &settings,
             Some(&container),
-            no_wayland(),
+            no_sockets(),
             |_| Ok(true),
             |_, _, _| panic!("should not recreate without Wayland session"),
         )
@@ -447,7 +465,7 @@ mod tests {
             Some(&existing),
             &updated,
             Some(&container),
-            no_wayland(),
+            no_sockets(),
             |_| Ok(true),
             |_, settings, _| {
                 recreated = true;
@@ -459,5 +477,71 @@ mod tests {
 
         assert!(recreated);
         assert_eq!(outcome, ApplyOutcome::Recreated);
+    }
+
+    #[test]
+    fn apply_recreates_stopped_container_when_pulse_socket_changed() {
+        let mut settings = test_settings(false);
+        settings.expose_pipewire = true;
+        let container = test_container(ContainerState::Exited, &settings);
+        let mut recreated = false;
+
+        let outcome = apply_updated_settings_with(
+            "agent",
+            Some(&settings),
+            &settings,
+            Some(&container),
+            SocketEnv {
+                pulse_current: Some(Path::new("/run/user/1000/pulse/native")),
+                ..no_sockets()
+            },
+            |_| Ok(true),
+            |_, _, _| {
+                recreated = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(recreated);
+        assert_eq!(outcome, ApplyOutcome::Recreated);
+
+        // Disappearing PulseAudio socket also recreates a stopped container so
+        // the stale bind mount is dropped.
+        let mut mounted = test_container(ContainerState::Exited, &settings);
+        mounted.labels.pulse_socket = Some("/run/user/1000/pulse/native".into());
+        let mut recreated_removed = false;
+        let outcome = apply_updated_settings_with(
+            "agent",
+            Some(&settings),
+            &settings,
+            Some(&mounted),
+            no_sockets(),
+            |_| Ok(true),
+            |_, _, _| {
+                recreated_removed = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(recreated_removed);
+        assert_eq!(outcome, ApplyOutcome::Recreated);
+
+        // Running container defers recreation when PulseAudio socket changed.
+        let running = test_container(ContainerState::Running, &settings);
+        let outcome = apply_updated_settings_with(
+            "agent",
+            Some(&settings),
+            &settings,
+            Some(&running),
+            SocketEnv {
+                pulse_current: Some(Path::new("/run/user/1000/pulse/native")),
+                ..no_sockets()
+            },
+            |_| Ok(true),
+            |_, _, _| panic!("should not recreate a running container"),
+        )
+        .unwrap();
+        assert_eq!(outcome, ApplyOutcome::DeferredWhileRunning);
     }
 }
