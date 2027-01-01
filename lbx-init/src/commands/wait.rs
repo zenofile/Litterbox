@@ -1,3 +1,7 @@
+use crate::utils::{
+    REAP_POLL_INTERVAL, REAP_POLL_INTERVAL_MS, install_termination_signal_handlers,
+    read_direct_child_pids, reap_children_nohang, terminate_with_grace,
+};
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::Args;
 use log::{debug, info, warn};
@@ -7,26 +11,22 @@ use nix::{
     poll::{PollFd, PollFlags, poll},
     sys::{
         inotify::{AddWatchFlags, InitFlags, Inotify},
-        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
-        wait::{WaitPidFlag, WaitStatus, waitpid},
+        signal::{Signal, kill},
     },
     unistd::Pid,
 };
 use shared::entrypoint::SESSION_LOCK_PATH;
 use std::{
     ffi::OsStr,
-    fs::{self, File},
+    fs::File,
     io::{ErrorKind, Read},
     os::fd::AsFd,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
-const REAP_POLL_INTERVAL_MS: u16 = 100;
-const REAP_POLL_INTERVAL: Duration = Duration::from_millis(REAP_POLL_INTERVAL_MS as u64);
 const LOCK_POLL_TIMEOUT_MS: u16 = 500;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -84,19 +84,8 @@ extern "C" fn handle_shutdown_signal(_signal: i32) {
 
 fn install_shutdown_signal_handlers() -> Result<()> {
     SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
-    let action = SigAction::new(
-        SigHandler::Handler(handle_shutdown_signal),
-        SaFlags::empty(),
-        SigSet::empty(),
-    );
-
-    for signal in [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP] {
-        // SAFETY: handler only stores to an AtomicBool.
-        unsafe { sigaction(signal, &action) }
-            .with_context(|| format!("Failed to install handler for {signal}"))?;
-    }
-
-    Ok(())
+    // SAFETY: `handle_shutdown_signal` only stores to an AtomicBool.
+    unsafe { install_termination_signal_handlers(handle_shutdown_signal) }
 }
 
 fn shutdown_requested() -> bool {
@@ -257,35 +246,7 @@ fn clear_reaped_satellite_pid(satellite_pid: &mut Option<i32>, reaped_pid: Pid) 
 }
 
 fn reap_available_children(satellite_pid: &mut Option<i32>) -> Result<()> {
-    loop {
-        match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::Exited(pid, status)) => {
-                debug!("Child process {pid} exited: {status}");
-                clear_reaped_satellite_pid(satellite_pid, pid);
-            }
-
-            Ok(WaitStatus::Signaled(pid, signal, _)) => {
-                debug!("Child process {pid} was killed with signal {signal}");
-                clear_reaped_satellite_pid(satellite_pid, pid);
-            }
-
-            Ok(WaitStatus::StillAlive) => break,
-
-            Ok(status) => {
-                warn!("Child signaled with unhandled status: {status:?}");
-            }
-
-            Err(Errno::EINTR) => continue,
-
-            Err(Errno::ECHILD) => {
-                debug!("Received ECHILD: No remaining unwaited-for child processes");
-                break;
-            }
-
-            Err(cause) => bail!(cause),
-        }
-    }
-
+    reap_children_nohang(|pid| clear_reaped_satellite_pid(satellite_pid, pid))?;
     Ok(())
 }
 
@@ -297,75 +258,28 @@ fn send_signal_to_other_processes(signal: Signal) -> Result<()> {
 }
 
 fn terminate_remaining_processes(grace_period: Duration) -> Result<()> {
-    reap_available_children(&mut None)?;
-    if !has_other_live_children(None) {
-        debug!("No remaining child processes");
-        return Ok(());
-    }
-
     // Ask any remaining processes (such as xwayland-satellite, or live
     // processes during an explicit shutdown) to exit cleanly, then force-kill
     // them if they do not within the grace period.
-    debug!("Sending SIGTERM to remaining processes");
-    send_signal_to_other_processes(Signal::SIGTERM)?;
-
-    let deadline = Instant::now() + grace_period;
-    loop {
-        reap_available_children(&mut None)?;
-        if !has_other_live_children(None) {
-            debug!("All remaining processes exited after SIGTERM");
-            return Ok(());
-        }
-
-        if Instant::now() >= deadline {
-            warn!(
-                "SIGTERM failed to terminate remaining processes within {} seconds, resorting to SIGKILL",
-                grace_period.as_secs()
-            );
-            break;
-        }
-
-        thread::sleep(REAP_POLL_INTERVAL);
-    }
-
-    send_signal_to_other_processes(Signal::SIGKILL)?;
-
-    // Reap what we can before exiting. Exiting PID 1 also tears down the PID
-    // namespace if any process somehow survives SIGKILL.
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < deadline {
-        reap_available_children(&mut None)?;
-        if !has_other_live_children(None) {
-            debug!("All remaining processes exited after SIGKILL");
-            return Ok(());
-        }
-        thread::sleep(REAP_POLL_INTERVAL);
-    }
-
-    warn!("Some processes survived SIGKILL; exiting anyway");
-    Ok(())
+    terminate_with_grace(
+        grace_period,
+        REAP_POLL_INTERVAL,
+        "remaining processes",
+        send_signal_to_other_processes,
+        || {
+            reap_available_children(&mut None)?;
+            Ok(!has_other_live_children(None))
+        },
+        || false,
+    )
 }
 
-fn parse_child_pids(proc_children: &str) -> impl Iterator<Item = i32> + '_ {
-    proc_children
-        .split_whitespace()
-        .filter_map(|s| s.parse::<i32>().ok())
-}
-
-fn has_other_children(proc_children: &str, ignored_pid: Option<i32>) -> bool {
-    parse_child_pids(proc_children).any(|pid| ignored_pid != Some(pid))
+fn has_other_pid(pids: impl IntoIterator<Item = i32>, ignored_pid: Option<i32>) -> bool {
+    pids.into_iter().any(|pid| ignored_pid != Some(pid))
 }
 
 fn has_other_live_children(ignored_pid: Option<i32>) -> bool {
-    let Ok(tasks) = fs::read_dir("/proc/self/task") else {
-        return false;
-    };
-
-    tasks.flatten().any(|entry| {
-        fs::read_to_string(entry.path().join("children"))
-            .ok()
-            .is_some_and(|content| has_other_children(&content, ignored_pid))
-    })
+    has_other_pid(read_direct_child_pids(None), ignored_pid)
 }
 
 fn should_start_xwayland_satellite(wayland_display: Option<&OsStr>) -> bool {
@@ -404,14 +318,18 @@ fn start_xwayland_satellite() -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::parse_child_pids;
+    use std::fs;
+    use std::thread;
+    use std::time::Instant;
 
     #[test]
     fn detects_non_xwayland_children() {
-        assert!(!has_other_children("", Some(42)));
-        assert!(!has_other_children("42", Some(42)));
-        assert!(has_other_children("42 99", Some(42)));
-        assert!(has_other_children("42", None));
-        assert!(!has_other_children("not-a-pid", Some(42)));
+        assert!(!has_other_pid(parse_child_pids(""), Some(42)));
+        assert!(!has_other_pid(parse_child_pids("42"), Some(42)));
+        assert!(has_other_pid(parse_child_pids("42 99"), Some(42)));
+        assert!(has_other_pid(parse_child_pids("42"), None));
+        assert!(!has_other_pid(parse_child_pids("not-a-pid"), Some(42)));
     }
 
     #[test]
@@ -513,7 +431,7 @@ mod tests {
             &mut satellite_pid,
             || false,
             |_| Ok(()),
-            |ignored| has_other_children("42", ignored),
+            |ignored| has_other_pid(parse_child_pids("42"), ignored),
         )
         .unwrap();
 

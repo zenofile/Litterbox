@@ -1,8 +1,10 @@
 use anyhow::{Context, Result, anyhow, ensure};
+use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg, OFlag};
 use nix::sys::signal::kill;
 use nix::sys::stat::Mode;
 use nix::unistd::{Pid, mkfifo};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -98,10 +100,25 @@ fn ensure_file_exists(path: &Path) -> Result<()> {
     }
 }
 
+/// Ensure a private parent directory and an empty placeholder file exist at
+/// `path` so Podman has a bind-mount source before the daemon binds the socket.
+fn ensure_sock_placeholder(path: &Path, label: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.is_dir()
+    {
+        fs::remove_dir(path)
+            .with_context(|| format!("Failed to remove stale {label} placeholder dir {path:?}"))?;
+    }
+    ensure_file_exists(path)
+}
+
 /// Makes sure the SSH agent socket path exists so that podman has a file to
 /// bind-mount before the daemon has started and bound the actual socket.
 pub fn ensure_ssh_sock_placeholder(lbx_name: &str) -> Result<()> {
-    ensure_file_exists(&ssh_sock_path(lbx_name)?)
+    ensure_sock_placeholder(&ssh_sock_path(lbx_name)?, "SSH")
 }
 
 /// Makes sure the session lock file exists so that podman has a file to
@@ -124,17 +141,7 @@ pub fn dbus_config_path(lbx_name: &str) -> Result<PathBuf> {
 /// Makes sure a placeholder exists at the D-Bus proxy socket path so Podman
 /// has a bind-mount source before the daemon binds the real socket.
 pub fn ensure_dbus_sock_placeholder(lbx_name: &str) -> Result<()> {
-    let path = dbus_sock_path(lbx_name)?;
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&path)
-        && meta.is_dir()
-    {
-        fs::remove_dir(&path)
-            .with_context(|| format!("Failed to remove stale D-Bus placeholder dir {path:?}"))?;
-    }
-    ensure_file_exists(&path)
+    ensure_sock_placeholder(&dbus_sock_path(lbx_name)?, "D-Bus")
 }
 
 /// Create a directory (and parents) and restrict it to the current user.
@@ -189,7 +196,6 @@ pub fn is_pid_alive(pid: Pid) -> bool {
 
 /// Remove `path` if it exists (file, socket, symlink, or empty directory).
 /// Returns `Ok(true)` if an entry was removed, or `Ok(false)` if missing.
-#[cfg(feature = "dbus-url-opening")]
 fn remove_entry_if_exists(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => {
@@ -212,6 +218,43 @@ pub fn remove_file_if_exists(path: &Path) -> Result<bool> {
         Ok(()) => Ok(true),
         Err(cause) if cause.kind() == ErrorKind::NotFound => Ok(false),
         Err(cause) => Err(cause.into()),
+    }
+}
+
+/// Acquire a blocking `flock(2)` on `file`, retrying on `EINTR`.
+fn lock_file(mut file: File, arg: FlockArg, path: &Path) -> Result<Flock<File>> {
+    loop {
+        match Flock::lock(file, arg) {
+            Ok(locked) => return Ok(locked),
+            Err((returned, Errno::EINTR)) => file = returned,
+            Err((_, cause)) => return Err(anyhow!("Failed to lock {path:?}: {cause}")),
+        }
+    }
+}
+
+/// Holds an exclusive `flock(2)` advisory lock on a lockfile until dropped.
+pub struct FileLock(#[allow(dead_code)] Flock<File>);
+
+impl fmt::Debug for FileLock {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FileLock(..)")
+    }
+}
+
+impl FileLock {
+    /// Open or create `path` and acquire an exclusive blocking `flock(2)` lock.
+    pub fn acquire_exclusive(path: &Path, mode: Option<u32>, label: &str) -> Result<Self> {
+        ensure_parent_dir(path)?;
+        let mut opts = OpenOptions::new();
+        opts.create(true).read(true).write(true).truncate(false);
+        if let Some(mode) = mode {
+            opts.mode(mode);
+        }
+        let file = opts
+            .open(path)
+            .with_context(|| format!("Failed to open {label} {path:?}"))?;
+
+        Ok(Self(lock_file(file, FlockArg::LockExclusive, path)?))
     }
 }
 
@@ -243,8 +286,7 @@ impl SessionLockFile {
             Err(cause) => return Err(cause.into()),
         };
 
-        let mut locked = Flock::lock(file, FlockArg::LockShared)
-            .map_err(|(_, cause)| anyhow!("Failed to lock {:?}: {cause}", self.path))?;
+        let mut locked = lock_file(file, FlockArg::LockShared, &self.path)?;
         Self::read_pids_from_file(&mut locked)
     }
 
@@ -296,8 +338,7 @@ impl SessionLockFile {
             Err(cause) => return Err(cause.into()),
         };
 
-        let mut locked = Flock::lock(file, FlockArg::LockExclusive)
-            .map_err(|(_, cause)| anyhow!("Failed to lock {:?}: {cause}", self.path))?;
+        let mut locked = lock_file(file, FlockArg::LockExclusive, &self.path)?;
         let mut pids = Self::read_pids_from_file(&mut locked)?;
 
         if !mutate(&mut pids) {
@@ -480,59 +521,38 @@ pub fn read_file(path: &Path) -> Result<String> {
     Ok(fs::read_to_string(path)?)
 }
 
-pub struct SshSockFile {
+/// Guards a host-side daemon Unix socket. Ensures a private parent directory,
+/// removes stale placeholders/sockets before binding, and cleans up on drop.
+pub struct SocketFileGuard {
     path: PathBuf,
+    label: &'static str,
+    warn_if_missing_on_drop: bool,
 }
 
-impl SshSockFile {
-    pub fn new(lbx_name: &str) -> Result<Self> {
-        let path = ssh_sock_path(lbx_name)?;
-
-        if fs::exists(&path)? {
-            log::warn!("Deleting old SSH socket: {path:#?}");
-            fs::remove_file(&path)?;
-        } else {
-            ensure_parent_dir(&path)?;
-        }
-
-        Ok(Self { path })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for SshSockFile {
-    fn drop(&mut self) {
-        match remove_file_if_exists(&self.path) {
-            Ok(true) => {}
-            Ok(false) => log::error!("No SSH socket file to clean up: {:#?}", self.path()),
-            Err(e) => log::error!("Failed to remove {:#?}, error: {:#?}", self.path, e),
-        }
-    }
-}
-
-/// Guards the host-side D-Bus proxy socket. Removes stale placeholders/sockets
-/// before binding and removes the socket again on drop.
-#[cfg(feature = "dbus-url-opening")]
-pub struct DbusSockFile {
-    path: PathBuf,
-}
-
-#[cfg(feature = "dbus-url-opening")]
-impl DbusSockFile {
-    pub fn new(lbx_name: &str) -> Result<Self> {
-        let path = dbus_sock_path(lbx_name)?;
+impl SocketFileGuard {
+    fn prepare(path: PathBuf, label: &'static str, warn_if_missing_on_drop: bool) -> Result<Self> {
         if let Some(parent) = path.parent() {
             ensure_private_dir(parent)?;
         }
 
         if remove_entry_if_exists(&path)? {
-            log::debug!("Deleted old D-Bus proxy socket: {path:#?}");
+            log::debug!("Deleted old {label} socket: {path:#?}");
         }
 
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            label,
+            warn_if_missing_on_drop,
+        })
+    }
+
+    pub fn for_ssh(lbx_name: &str) -> Result<Self> {
+        Self::prepare(ssh_sock_path(lbx_name)?, "SSH", true)
+    }
+
+    #[cfg(feature = "dbus-url-opening")]
+    pub fn for_dbus(lbx_name: &str) -> Result<Self> {
+        Self::prepare(dbus_sock_path(lbx_name)?, "D-Bus proxy", false)
     }
 
     pub fn path(&self) -> &Path {
@@ -540,11 +560,17 @@ impl DbusSockFile {
     }
 }
 
-#[cfg(feature = "dbus-url-opening")]
-impl Drop for DbusSockFile {
+impl Drop for SocketFileGuard {
     fn drop(&mut self) {
         match remove_file_if_exists(&self.path) {
             Ok(true) => {}
+            Ok(false) if self.warn_if_missing_on_drop => {
+                log::error!(
+                    "No {} socket file to clean up: {:#?}",
+                    self.label,
+                    self.path
+                );
+            }
             Ok(false) => {}
             Err(e) => log::error!("Failed to remove {:#?}, error: {:#?}", self.path, e),
         }
@@ -1140,6 +1166,69 @@ mod tests {
         std::os::unix::fs::symlink(&expected, &sock_link).unwrap();
         assert!(is_unix_socket(&expected));
         assert!(is_unix_socket(&sock_link));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_lock_sets_mode_and_excludes_concurrent_nonblocking_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("litterbox-file-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        let lock_path = dir.join("nested/test.lock");
+        let guard = FileLock::acquire_exclusive(&lock_path, Some(0o600), "test lock").unwrap();
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Another open file descriptor cannot acquire a non-blocking exclusive lock while held.
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(Flock::lock(probe, FlockArg::LockExclusiveNonblock).is_err());
+
+        drop(guard);
+
+        let probe = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(Flock::lock(probe, FlockArg::LockExclusiveNonblock).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn socket_file_guard_cleans_stale_entries_and_removes_socket_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "litterbox-socket-guard-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let sock_path = dir.join("ssh/dev.sock");
+        fs::create_dir_all(&sock_path).unwrap();
+
+        let guard = SocketFileGuard::prepare(sock_path.clone(), "SSH", false).unwrap();
+        assert!(!sock_path.exists());
+        assert_eq!(
+            fs::metadata(sock_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        fs::write(guard.path(), b"sock").unwrap();
+        assert!(sock_path.exists());
+        drop(guard);
+        assert!(!sock_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

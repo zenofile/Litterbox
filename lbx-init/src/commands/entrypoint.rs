@@ -1,6 +1,9 @@
 use crate::files;
 use crate::sandbox;
-use crate::utils::SU_BINARIES;
+use crate::utils::{
+    REAP_POLL_INTERVAL, SU_BINARIES, install_termination_signal_handlers, read_direct_child_pids,
+    reap_children_nohang, terminate_with_grace,
+};
 
 use anyhow::{Context as _, Result, bail};
 use clap::Args;
@@ -10,7 +13,7 @@ use nix::{
     fcntl::{OFlag, open, openat},
     sys::{
         prctl::set_child_subreaper,
-        signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, kill, sigaction},
+        signal::{Signal, kill},
         stat::{Mode, fchmod},
         wait::{WaitPidFlag, WaitStatus, waitpid},
     },
@@ -30,11 +33,10 @@ use std::{
     path::Path,
     process::{Command as ProcessCommand, ExitCode, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const TERMINATE_GRACE_PERIOD: Duration = Duration::from_secs(10);
-const REAP_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 static INTERRUPT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -273,19 +275,8 @@ extern "C" fn handle_interrupt_signal(_signal: i32) {
 
 fn install_interrupt_handlers() -> Result<()> {
     INTERRUPT_COUNT.store(0, Ordering::Relaxed);
-    let action = SigAction::new(
-        SigHandler::Handler(handle_interrupt_signal),
-        SaFlags::empty(),
-        SigSet::empty(),
-    );
-
-    for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
-        // SAFETY: handler only increments an AtomicUsize.
-        unsafe { sigaction(signal, &action) }
-            .with_context(|| format!("Failed to install handler for {signal}"))?;
-    }
-
-    Ok(())
+    // SAFETY: `handle_interrupt_signal` only increments an AtomicUsize.
+    unsafe { install_termination_signal_handlers(handle_interrupt_signal) }
 }
 
 fn interrupt_count() -> usize {
@@ -408,30 +399,13 @@ where
     Ok(exit_code)
 }
 
-fn read_direct_child_pids(pid: i32) -> Vec<i32> {
-    let Ok(tasks) = fs::read_dir(format!("/proc/{pid}/task")) else {
-        return Vec::new();
-    };
-
-    tasks
-        .flatten()
-        .filter_map(|entry| fs::read_to_string(entry.path().join("children")).ok())
-        .flat_map(|content| {
-            content
-                .split_whitespace()
-                .filter_map(|s| s.parse::<i32>().ok())
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
 fn collect_descendant_pids(root_pid: i32) -> Vec<i32> {
     let mut descendants = Vec::new();
     let mut visited = HashSet::from([root_pid]);
     let mut queue = VecDeque::from([root_pid]);
 
     while let Some(pid) = queue.pop_front() {
-        for child_pid in read_direct_child_pids(pid) {
+        for child_pid in read_direct_child_pids(Some(pid)) {
             if visited.insert(child_pid) {
                 descendants.push(child_pid);
                 queue.push_back(child_pid);
@@ -455,84 +429,24 @@ fn signal_pids(pids: &[i32], signal: Signal) -> Result<()> {
     Ok(())
 }
 
-/// Reap all exited children without blocking. Returns `Ok(true)` when no
-/// child processes remain (`ECHILD`).
-fn reap_available_children() -> Result<bool> {
-    loop {
-        match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
-            Ok(WaitStatus::Exited(pid, exit_code)) => {
-                debug!("Child process {pid} exited with status {exit_code}");
-            }
-            Ok(WaitStatus::Signaled(pid, signal, _)) => {
-                debug!("Child process {pid} was killed with signal {signal}");
-            }
-            Ok(WaitStatus::StillAlive) => return Ok(false),
-            Ok(status) => {
-                warn!("Child signaled with unhandled status: {status:?}");
-            }
-            Err(Errno::EINTR) => continue,
-            Err(Errno::ECHILD) => return Ok(true),
-            Err(cause) => bail!(cause),
-        }
-    }
-}
-
 fn terminate_background_processes(
     grace_period: Duration,
-    mut force_kill_requested: impl FnMut() -> bool,
+    force_kill_requested: impl FnMut() -> bool,
 ) -> Result<()> {
-    if reap_available_children()? {
-        return Ok(());
-    }
-
     // Signal only descendants of this entrypoint session so other concurrent
     // sessions or backgrounded tasks in the same container are left untouched.
     let self_pid = std::process::id() as i32;
-    let descendants = collect_descendant_pids(self_pid);
-    signal_pids(&descendants, Signal::SIGTERM)?;
-
-    let deadline = Instant::now() + grace_period;
-    loop {
-        if reap_available_children()? {
-            debug!("All background processes exited after SIGTERM");
-            return Ok(());
-        }
-
-        if force_kill_requested() {
-            warn!("Second interrupt received; sending SIGKILL to remaining background processes");
-            break;
-        }
-
-        if Instant::now() >= deadline {
-            warn!(
-                "SIGTERM failed to kill background processes in {} seconds, resorting to SIGKILL",
-                grace_period.as_secs()
-            );
-            break;
-        }
-
-        std::thread::sleep(REAP_POLL_INTERVAL);
-    }
-
-    let kill_deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        let remaining = collect_descendant_pids(self_pid);
-        signal_pids(&remaining, Signal::SIGKILL)?;
-
-        if reap_available_children()? {
-            debug!("All background processes exited after SIGKILL");
-            return Ok(());
-        }
-
-        if Instant::now() >= kill_deadline {
-            warn!("Some background processes survived SIGKILL; exiting anyway");
-            break;
-        }
-
-        std::thread::sleep(REAP_POLL_INTERVAL);
-    }
-
-    Ok(())
+    terminate_with_grace(
+        grace_period,
+        REAP_POLL_INTERVAL,
+        "background processes",
+        |signal| {
+            let descendants = collect_descendant_pids(self_pid);
+            signal_pids(&descendants, signal)
+        },
+        || reap_children_nohang(|_| {}),
+        force_kill_requested,
+    )
 }
 
 #[cfg(test)]
@@ -868,6 +782,8 @@ mod tests {
 
     #[test]
     fn collect_descendant_pids_finds_nested_children_and_signal_pids_stops_them() {
+        use std::time::Instant;
+
         let mut parent = ProcessCommand::new("sh")
             .args(["-c", "sleep 30 & wait"])
             .spawn()

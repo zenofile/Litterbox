@@ -10,7 +10,6 @@
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use log::{debug, info};
-use nix::fcntl::{Flock, FlockArg};
 use shared::mountinfo;
 use std::{
     collections::HashMap,
@@ -38,24 +37,11 @@ pub struct ResolvedMount {
 
 /// Serialises mount changes for one Litterbox across concurrent `enter`
 /// invocations.
-pub struct MountLock(#[allow(dead_code)] Flock<fs::File>);
+pub use crate::files::FileLock as MountLock;
 
 pub fn lock(lbx_name: &str) -> Result<MountLock> {
     let path = files::mount_lock_path(lbx_name)?;
-    files::ensure_parent_dir(&path)?;
-
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("Failed to open mount lock file {path:?}"))?;
-
-    let guard = Flock::lock(file, FlockArg::LockExclusive)
-        .map_err(|(_, cause)| anyhow!("Failed to lock {path:?}: {cause}"))?;
-
-    Ok(MountLock(guard))
+    files::FileLock::acquire_exclusive(&path, None, "mount lock file")
 }
 
 /// Resolve the user-supplied mount sources to stable host paths and container

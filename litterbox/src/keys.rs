@@ -1,57 +1,19 @@
 use anyhow::{Context, Result, anyhow, bail};
 use argon2::Argon2;
 use inquire::{Confirm, MultiSelect, Password};
-use nix::errno::Errno;
-use nix::fcntl::{Flock, FlockArg};
 use russh::keys::{
     Algorithm, EcdsaCurve, PrivateKey, decode_secret_key,
     pkcs8::{decode_pkcs8, encode_pkcs8_encrypted},
     ssh_key::LineEnding,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt,
-    fs::{File, OpenOptions},
-    io::Read,
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
-};
+use std::{io::Read, path::Path};
 
 use crate::{agent::AgentKey, files};
 
-struct KeyfileLock(#[allow(dead_code)] Flock<File>);
-
-impl fmt::Debug for KeyfileLock {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("KeyfileLock(..)")
-    }
-}
-
-impl KeyfileLock {
-    fn acquire() -> Result<Self> {
-        let lock_path = files::keyfile_lock_path()?;
-        files::ensure_parent_dir(&lock_path)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(&lock_path)
-            .with_context(|| format!("Failed to open keyfile lock {lock_path:?}"))?;
-
-        loop {
-            match Flock::lock(file, FlockArg::LockExclusive) {
-                Ok(guard) => return Ok(Self(guard)),
-                Err((returned, Errno::EINTR)) => file = returned,
-                Err((_, cause)) => {
-                    return Err(anyhow!(
-                        "Failed to lock keyfile lock {lock_path:?}: {cause}"
-                    ));
-                }
-            }
-        }
-    }
+fn acquire_keyfile_lock() -> Result<files::FileLock> {
+    let lock_path = files::keyfile_lock_path()?;
+    files::FileLock::acquire_exclusive(&lock_path, Some(0o600), "keyfile lock")
 }
 
 fn generate_private_key() -> PrivateKey {
@@ -214,7 +176,7 @@ pub struct Keys {
     password_hash: String,
     keys: Vec<Key>,
     #[serde(skip)]
-    _lock: Option<KeyfileLock>,
+    _lock: Option<files::FileLock>,
 }
 
 impl Keys {
@@ -279,7 +241,7 @@ impl Keys {
             return Ok(keys);
         }
 
-        let _lock = KeyfileLock::acquire()?;
+        let _lock = acquire_keyfile_lock()?;
         if let Some(keys) = Self::load_existing()? {
             return Ok(keys);
         }
@@ -291,7 +253,7 @@ impl Keys {
     /// Acquire the exclusive keyfile lock and load the keyfile for mutation.
     /// The lock remains held until the returned `Keys` value is dropped.
     pub fn load_for_write() -> Result<Self> {
-        let lock = KeyfileLock::acquire()?;
+        let lock = acquire_keyfile_lock()?;
         let mut keys = match Self::load_existing()? {
             Some(keys) => keys,
             None => {

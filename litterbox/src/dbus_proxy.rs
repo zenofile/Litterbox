@@ -34,7 +34,7 @@ mod imp {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
     use zbus::{Connection, Proxy, fdo};
 
-    use crate::files::{self, DbusSockFile};
+    use crate::files::{self, SocketFileGuard};
 
     const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
     const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -51,12 +51,12 @@ mod imp {
         _private_conn: Connection,
         _host_conn: Option<Connection>,
         config_path: std::path::PathBuf,
-        _sock_guard: DbusSockFile,
+        _sock_guard: SocketFileGuard,
     }
 
     impl DbusProxy {
         pub async fn start(lbx_name: &str) -> Result<Self> {
-            let sock_guard = DbusSockFile::new(lbx_name)?;
+            let sock_guard = SocketFileGuard::for_dbus(lbx_name)?;
             let sock_path = sock_guard.path().to_path_buf();
             let config_path = files::dbus_config_path(lbx_name)?;
 

@@ -17,7 +17,7 @@ use crate::commands::confirm;
 use crate::env::has_graphical_display;
 #[cfg(feature = "gui")]
 use crate::env::litterbox_binary_path;
-use crate::files::{ConfirmFifo, SshSockFile};
+use crate::files::{ConfirmFifo, SocketFileGuard};
 use crate::utils::{extract_stdout, trace_arguments};
 
 #[derive(PartialEq, Eq, Hash, Display, Clone, Copy, Debug, EnumString)]
@@ -446,7 +446,7 @@ fn spawn_agent_server(
     lbx_name: String,
     confirmer: Confirmer,
     agent_state: Arc<AgentState>,
-    ssh_sock: Option<SshSockFile>,
+    ssh_sock: Option<SocketFileGuard>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         log::debug!("Starting SSH agent server task");
@@ -547,7 +547,7 @@ pub async fn start_ssh_agent(
 
     let agent_state = Arc::new(AgentState::default());
 
-    let ssh_sock = SshSockFile::new(lbx_name)?;
+    let ssh_sock = SocketFileGuard::for_ssh(lbx_name)?;
     let agent_path = ssh_sock.path().to_owned();
 
     log::debug!("Binding SSH socket: {agent_path:#?}");
